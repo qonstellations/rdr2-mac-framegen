@@ -17,7 +17,9 @@
 #include "config.h"
 #include "hooks.h"
 #include "hudless.h"
+#include "pure_camera.h"
 #include "pure_core.h"
+#include "pure_dynamic_fg.h"
 #include "slfg.h"
 
 static void (*logf_)(const char *);
@@ -49,10 +51,11 @@ static PFun_slPCLSetMarker *pMarker;
 
 static const sl::ViewportHandle viewport{0u};
 static uint32_t frameIndex;
-static int fgOn, wantOn = 1, supported = 1;
+static int fgOn, wantOn = 1, supported = 1, curNumGen = 1;
 static int autoDisabled, autoReason;
 static LONG missed, presents, onAt;
 static void *activeDevice;
+static int probePhase, probePresCount, probeBaseCount;
 
 static SRWLOCK logCacheLock = SRWLOCK_INIT;
 static PureLogCache slLogCache;
@@ -185,18 +188,26 @@ extern "C" void slfg_set_device(void *device) {
     }
 }
 
-static void set_mode(int on) {
+static void set_mode_num(int on, int numGen) {
     AcquireSRWLockExclusive(&modeLock);
     if (pDLSSGSetOptions) {
         sl::DLSSGOptions o{};
         o.mode = on ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff;
-        o.numFramesToGenerate = 1;
+        o.numFramesToGenerate = (uint32_t)(numGen > 0 ? numGen : 1);
         sl::Result r = pDLSSGSetOptions(viewport, o);
-        if (on != fgOn) LOG("STREAMLINE frame generation %s -> %d", on ? "ON" : "OFF", (int)r);
+        if (on != fgOn || (on && numGen != curNumGen)) {
+            LOG("STREAMLINE frame generation %s (gen=%d, %dx) -> %d",
+                on ? "ON" : "OFF", numGen, numGen + 1, (int)r);
+        }
         if (on && !fgOn) onAt = presents;
         __atomic_store_n(&fgOn, on, __ATOMIC_RELEASE);
+        curNumGen = numGen;
     }
     ReleaseSRWLockExclusive(&modeLock);
+}
+
+static void set_mode(int on) {
+    set_mode_num(on, probePhase > 0 && curNumGen > 0 ? curNumGen : 1);
 }
 
 static void drain_tokens_and_hudless(void) {
@@ -243,7 +254,7 @@ extern "C" void slfg_on_frame(const UpscalerFrame *f) {
     SlfgAutoEvalFn autoFn = __atomic_load_n(&autoEvalCb, __ATOMIC_ACQUIRE);
     if (autoFn && intervalMs > 0.0) {
         int rsn = 0;
-        int allow = autoFn(intervalMs - sleepMs, 1, &rsn);
+        int allow = autoFn(intervalMs, sleepMs, &rsn);
         __atomic_store_n(&autoDisabled, !allow, __ATOMIC_RELEASE);
         __atomic_store_n(&autoReason, rsn, __ATOMIC_RELEASE);
     }
@@ -254,30 +265,22 @@ extern "C" void slfg_on_frame(const UpscalerFrame *f) {
         int dx = 0, dy = 0;
         fcb(&dx, &dy);
         int thresh = __atomic_load_n(&fgset.flick_thresh, __ATOMIC_ACQUIRE);
-        if (thresh > 0 && ((double)dx * dx + (double)dy * dy) >= (double)thresh * thresh) flickReset = 1;
+        flickReset = pure_flick_should_reset(dx, dy, thresh);
     }
 
     FgSettings cfgSnap{};
     config_snapshot(&cfgSnap);
-    float fovDeg = cfgSnap.dlss_fov;
-    if (!std::isfinite(fovDeg) || fovDeg < 50.0f || fovDeg > 110.0f) fovDeg = 60.0f;
-    float fov = (std::isfinite(f->fov) && f->fov > 0.05f && f->fov < 3.0f)
-        ? f->fov : (fovDeg * 3.14159265f / 180.0f);
-    float nearZ = (std::isfinite(f->nearZ) && std::isfinite(f->farZ) && f->nearZ > 0.001f && f->farZ > f->nearZ)
-        ? f->nearZ : 0.15f;
-    float farZ = (std::isfinite(f->nearZ) && std::isfinite(f->farZ) && f->nearZ > 0.001f && f->farZ > f->nearZ)
-        ? f->farZ : 10000.0f;
+    PureCameraResult cam{};
+    pure_camera_resolve(f->nearZ, f->farZ, f->fov, cfgSnap.dlss_fov,
+                        f->outW, f->outH, f->depthInverted, &cam);
 
-    const float aspect = f->outH ? (float)f->outW / (float)f->outH : (16.0f / 9.0f);
-    const float fproj = 1.0f / tanf(fov * 0.5f);
     sl::Constants c{};
-    for (int i = 0; i < 4; i++) c.cameraViewToClip[i] = sl::float4(0, 0, 0, 0);
-    c.cameraViewToClip[0].x = fproj / aspect;
-    c.cameraViewToClip[1].y = fproj;
-    c.cameraViewToClip[2].z = f->depthInverted ? nearZ / (nearZ - farZ) : farZ / (farZ - nearZ);
-    c.cameraViewToClip[2].w = 1;
-    c.cameraViewToClip[3].z = f->depthInverted ? -farZ * nearZ / (nearZ - farZ) : -nearZ * farZ / (farZ - nearZ);
-    sl::matrixFullInvert(c.clipToCameraView, c.cameraViewToClip);
+    for (int i = 0; i < 4; i++) {
+        c.cameraViewToClip[i] = sl::float4(cam.viewToClip[i][0], cam.viewToClip[i][1],
+                                           cam.viewToClip[i][2], cam.viewToClip[i][3]);
+        c.clipToCameraView[i] = sl::float4(cam.clipToView[i][0], cam.clipToView[i][1],
+                                           cam.clipToView[i][2], cam.clipToView[i][3]);
+    }
     sl::float4x4 id{};
     for (int i = 0; i < 4; i++) id[i] = sl::float4(i == 0, i == 1, i == 2, i == 3);
     c.clipToLensClip = id;
@@ -290,15 +293,16 @@ extern "C" void slfg_on_frame(const UpscalerFrame *f) {
     c.cameraUp = { 0, 1, 0 };
     c.cameraRight = { 1, 0, 0 };
     c.cameraFwd = { 0, 0, 1 };
-    c.cameraNear = nearZ;
-    c.cameraFar = farZ;
-    c.cameraFOV = fov;
-    c.cameraAspectRatio = aspect;
+    c.cameraNear = cam.nearZ;
+    c.cameraFar = cam.farZ;
+    c.cameraFOV = cam.fovRad;
+    c.cameraAspectRatio = cam.aspect;
     c.depthInverted = f->depthInverted ? sl::Boolean::eTrue : sl::Boolean::eFalse;
     c.cameraMotionIncluded = sl::Boolean::eTrue;
     c.motionVectors3D = sl::Boolean::eFalse;
     int fgNow = __atomic_load_n(&fgOn, __ATOMIC_ACQUIRE);
     c.reset = (f->reset || flickReset || !fgNow) ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+    if (probePhase > 0) probeBaseCount++;
 
     sl::Result rc = pSetConstants(c, *tok, viewport);
     const uint32_t srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
@@ -359,8 +363,15 @@ static int hudless_tag(ID3D12Resource *t, sl::FrameToken *tok) {
 }
 
 static int before_present(IDXGISwapChain *sc, PureFrameEntry *outEntry) {
+    unsigned scW = 0, scH = 0, scFmt = 0;
     IDXGISwapChain3 *sc3 = nullptr;
     if (SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&sc3)))) {
+        DXGI_SWAP_CHAIN_DESC1 sd{};
+        if (SUCCEEDED(sc3->GetDesc1(&sd))) {
+            scW = sd.Width;
+            scH = sd.Height;
+            scFmt = (unsigned)sd.Format;
+        }
         ID3D12Resource *bb = nullptr;
         if (SUCCEEDED(sc3->GetBuffer(sc3->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&bb))) && bb) {
             hudless_present(bb);
@@ -368,6 +379,12 @@ static int before_present(IDXGISwapChain *sc, PureFrameEntry *outEntry) {
         }
         sc3->Release();
     }
+
+    ID3D12CommandQueue *q = nullptr;
+    AcquireSRWLockShared(&queueLock);
+    if (gameQueue) { gameQueue->AddRef(); q = gameQueue; }
+    ReleaseSRWLockShared(&queueLock);
+    hudless_flush_trace(q, scW, scH, scFmt);
 
     AcquireSRWLockExclusive(&fifoLock);
     int haveTok = pure_fifo_pop(&tokenFifo, outEntry);
@@ -377,10 +394,41 @@ static int before_present(IDXGISwapChain *sc, PureFrameEntry *outEntry) {
     else if (++missed >= 3 && fgOn) set_mode(0);
 
     int mode = __atomic_load_n(&fgset.fg_mode, __ATOMIC_ACQUIRE);
+    if (mode == FG_MODE_OFF && probePhase > 0) {
+        probePhase = 0;
+        curNumGen = 1;
+    }
     int autoOff = (mode == FG_MODE_AUTO) && __atomic_load_n(&autoDisabled, __ATOMIC_ACQUIRE);
     int shouldOn = wantOn && (mode != FG_MODE_OFF) && !autoOff && !missed;
     if (shouldOn && !fgOn) set_mode(1);
     else if (!shouldOn && fgOn) set_mode(0);
+
+    // Opt-in 120-frame multi-frame capability probe (2 = 3x, 3 = 4x -> restore 1 = 2x).
+    if (__atomic_load_n(&fgset.mfg_probe, __ATOMIC_ACQUIRE) && fgOn && pDLSSGSetOptions) {
+        if (probePhase == 0) {
+            probePhase = 1;
+            probePresCount = 0;
+            probeBaseCount = 0;
+            set_mode_num(1, 2);
+        } else if (++probePresCount >= 120) {
+            sl::DLSSGState ps{};
+            sl::Result gr = pDLSSGGetState ? pDLSSGGetState(viewport, ps, nullptr) : sl::Result::eErrorMissingInputParameter;
+            LOG("MFG_PROBE step numFrames=%d (%dx): getState=%d status=0x%x baseFrames=%d presents=%d slPresented=%u",
+                curNumGen, curNumGen + 1, (int)gr, (unsigned)ps.status,
+                probeBaseCount, probePresCount, ps.numFramesActuallyPresented);
+            if (probePhase == 1) {
+                probePhase = 2;
+                probePresCount = 0;
+                probeBaseCount = 0;
+                set_mode_num(1, 3);
+            } else {
+                probePhase = 0;
+                set_mode_num(1, 1);
+                __atomic_store_n(&fgset.mfg_probe, 0, __ATOMIC_RELEASE);
+                config_save();
+            }
+        }
+    }
 
     int hudTagged = 0;
     if (haveTok && outEntry->token) {
@@ -395,14 +443,8 @@ static int before_present(IDXGISwapChain *sc, PureFrameEntry *outEntry) {
 
     // Always invoke overlay even when token FIFO is empty (pause/main menu/loading).
     SlfgOverlayFn ov = __atomic_load_n(&overlayCb, __ATOMIC_ACQUIRE);
-    if (ov) {
-        ID3D12CommandQueue *q = nullptr;
-        AcquireSRWLockShared(&queueLock);
-        if (gameQueue) { gameQueue->AddRef(); q = gameQueue; }
-        ReleaseSRWLockShared(&queueLock);
-        ov(sc, q);
-        if (q) q->Release();
-    }
+    if (ov) ov(sc, q);
+    if (q) q->Release();
     return haveTok && hudTagged ? 2 : haveTok;
 }
 

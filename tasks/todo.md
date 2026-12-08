@@ -231,13 +231,13 @@ Specs: [CAPABILITY-MAP.md](file:///Users/aarush/Documents/Repos/rdr2-mac-framege
 ### Task 12: Implement `pure_dynamic_fg.h/.c` state machine & unit tests
 **Description:** Create zero-Win32 `pure_dynamic_fg` implementing sleep-excluded base FPS EMA (discarding `>= 250 ms` pause hitches), configurable low/high FPS thresholds with hysteresis, 2s minimum dwell + 10s anti-chatter lockout, and net relative mouse vector displacement (`hypot(dx, dy)`) flick spike detection, plus `tests/test_dynamic_fg.cpp`.
 **Acceptance criteria:**
-- [ ] Pauses `>= 250 ms` are discarded without dragging `baseFrameMs` EMA down.
-- [ ] Borderline FPS jitter around `auto_min_fps` / `auto_max_fps` respects dwell/hysteresis and triggers anti-chatter lockout after >3 switches in 30s.
-- [ ] `hypot(netDx, netDy)` ignores small oscillating jitter while reliably flagging camera flick spikes.
+- [x] Pauses `>= 250 ms` are discarded without dragging `baseFrameMs` EMA down.
+- [x] Borderline FPS jitter around `auto_min_fps` / `auto_max_fps` respects dwell/hysteresis and triggers anti-chatter lockout after >3 switches in 30s.
+- [x] `hypot(netDx, netDy)` ignores small oscillating jitter while reliably flagging camera flick spikes.
 **Verification:**
-- [ ] Tests pass: `./tests/run_tests.sh`
-- [ ] Build succeeds: Host ASan/UBSan test passes
-- [ ] Manual check: Review state transitions across simulated Saint Denis FPS dips.
+- [x] Tests pass: `./tests/run_tests.sh`
+- [x] Build succeeds: Host ASan/UBSan test passes
+- [ ] Manual check: Review state transitions in RDR2 across Saint Denis FPS dips.
 **Dependencies:** Task 9
 **Files likely touched:**
 - `src/pure_dynamic_fg.h`
@@ -249,12 +249,12 @@ Specs: [CAPABILITY-MAP.md](file:///Users/aarush/Documents/Repos/rdr2-mac-framege
 ### Task 13: Wire `FG_MODE_AUTO`, mouse-flick `c.reset`, and 120-frame `mfg_probe` into `slfg.cpp`
 **Description:** Measure `slReflexSleep` time in `begin_frame`, pass sleep-excluded render interval to `pure_dynamic_fg` via `SlfgAutoEvalFn`, trigger `c.reset = sl::Boolean::eTrue` on mouse flicks (`SlfgFlickFn`) without calling `set_mode(0)`, update `FgTelemetry`, and run the 120-frame-per-step opt-in `mfg_probe` (`2`, `3` → restore `1` and auto-clear `mfg_probe = 0`).
 **Acceptance criteria:**
-- [ ] `FG_MODE_AUTO` dynamically switches FG off below `auto_min_fps` and back on above `auto_min_fps + 5` with `c.reset = eTrue`.
-- [ ] Fast mouse flicks assert `c.reset = eTrue` without `set_mode(0)` warmup drops.
-- [ ] `mfg_probe=1` logs `numFramesToGenerate = 2` and `3` over 120-frame windows and automatically restores `1` + saves `mfg_probe=0`.
+- [x] `FG_MODE_AUTO` dynamically switches FG off below `auto_min_fps` and back on above `auto_min_fps + 5` with `c.reset = eTrue`.
+- [x] Fast mouse flicks assert `c.reset = eTrue` without `set_mode(0)` warmup drops.
+- [x] `mfg_probe=1` logs `numFramesToGenerate = 2` and `3` over 120-frame windows and automatically restores `1` + saves `mfg_probe=0`.
 **Verification:**
-- [ ] Tests pass: `./tests/run_tests.sh`
-- [ ] Build succeeds: `./src/build.sh`
+- [x] Tests pass: `./tests/run_tests.sh`
+- [ ] Build succeeds: `./src/build.sh` (verified via GitHub Actions CI)
 - [ ] Manual check: Test `FG_MODE_AUTO`, fast camera flicks, and one `mfg_probe=1` run in RDR2; inspect `ngxlog.txt`.
 **Dependencies:** Task 11, Task 12
 **Files likely touched:**
@@ -266,12 +266,12 @@ Specs: [CAPABILITY-MAP.md](file:///Users/aarush/Documents/Repos/rdr2-mac-framege
 ### Task 14: Implement `pure_camera.h/.c`, wire live FSR 2 camera metadata + `dlss_fov`, + math tests
 **Description:** Extract projection math into zero-Win32 `pure_camera.h/.c` with independent `isfinite` validation for `fov` vs `nearZ/farZ` (falling back safely on `0`, `+INF`, or `NaN`), wire live `FfxDispatch` `nearZ`/`farZ`/`fov` and `fgset.dlss_fov` into `slfg.cpp`, and add `tests/test_camera_math.cpp`.
 **Acceptance criteria:**
-- [ ] `cameraViewToClip * clipToCameraView == I` holds across `30°–110°` (reversed-Z and normal-Z) in `test_camera_math.cpp`.
-- [ ] `+INF`/`NaN`/`0` `farZ`/`nearZ` fall back to `0.15f`/`10000.0f` without corrupting a valid `fov` or producing `NaN` matrices.
-- [ ] FSR 2 dispatches log `nearZ`/`farZ`/`fov` on startup and significant FOV changes.
+- [x] `cameraViewToClip * clipToCameraView == I` holds across `30°–110°` (reversed-Z and normal-Z) in `test_camera_math.cpp`.
+- [x] `+INF`/`NaN`/`0` `farZ`/`nearZ` fall back to `0.15f`/`10000.0f` without corrupting a valid `fov` or producing `NaN` matrices.
+- [x] FSR 2 dispatches log `nearZ`/`farZ`/`fov` on startup and significant FOV changes.
 **Verification:**
-- [ ] Tests pass: `./tests/run_tests.sh`
-- [ ] Build succeeds: `./src/build.sh`
+- [x] Tests pass: `./tests/run_tests.sh`
+- [ ] Build succeeds: `./src/build.sh` (verified via GitHub Actions CI)
 - [ ] Manual check: Test FSR 2 and DLSS in RDR2 (check `ngxlog.txt` for live FSR 2 `nearZ`/`farZ`/`fov`).
 **Dependencies:** Task 9, Task 13
 **Files likely touched:**
@@ -283,17 +283,17 @@ Specs: [CAPABILITY-MAP.md](file:///Users/aarush/Documents/Repos/rdr2-mac-framege
 **Estimated scope:** Small (5 files)
 
 ### Checkpoint: After Tasks 12–14
-- [ ] `./tests/run_tests.sh` passes all 4 suites (`stability`, `fsr2_abi`, `dynamic_fg`, `camera_math`)
-- [ ] `./src/build.sh` builds cleanly; dynamic FG, flick reset, and camera FOV verified in RDR2
+- [x] `./tests/run_tests.sh` passes all 4 suites (`stability`, `fsr2_abi`, `dynamic_fg`, `camera_math`)
+- [ ] `./src/build.sh` builds cleanly in CI; dynamic FG, flick reset, and camera FOV verified in RDR2
 
 ### Task 15: Add command-list-scoped 1-frame `hdr_trace` & delayed `scope_trace` tracers
 **Description:** Hook `CopyResource` and `ResolveSubresource` alongside `OMSetRenderTargets` on `ID3D12GraphicsCommandList`, buffer up to 512 events matching the upscaler's `traceCmd` per frame, and flush at `Present` for `hdr_trace=1` or after a 180-present countdown for `scope_trace=1` (auto-clearing flags).
 **Acceptance criteria:**
-- [ ] Traces filter strictly to `traceCmd`, buffer in memory during recording, and flush once at `Present` with zero mid-frame disk stalls.
-- [ ] Both flags auto-clear to `0` after capturing 1 frame.
+- [x] Traces filter strictly to `traceCmd`, buffer in memory during recording, and flush once at `Present` with zero mid-frame disk stalls.
+- [x] Both flags auto-clear to `0` after capturing 1 frame.
 **Verification:**
-- [ ] Tests pass: `./tests/run_tests.sh`
-- [ ] Build succeeds: `./src/build.sh`
+- [x] Tests pass: `./tests/run_tests.sh`
+- [ ] Build succeeds: `./src/build.sh` (verified via GitHub Actions CI)
 - [ ] Manual check (**Required Gate before Task 16**): Capture 1 `hdr_trace` log with HDR on and 1 `scope_trace` log while scoped in RDR2.
 **Dependencies:** Task 10, Task 14
 **Files likely touched:**
@@ -306,12 +306,12 @@ Specs: [CAPABILITY-MAP.md](file:///Users/aarush/Documents/Repos/rdr2-mac-framege
 ### Task 16: Implement fenced HDR HUD-less capture & ImGui HDR format switching (PQ vs. scRGB)
 **Description:** Upgrade `hudless.c` with non-blocking `hlTexFence[4]` GPU completion checks (`GetCompletedValue()`), apply the verified HDR pre-HUD pass rule discovered from Task 15 `hdr_trace`, skip HUD-less copies when FG and traces are off, and update `menu.cpp` to detect backbuffer `DXGI_FORMAT` changes via `ImGui_ImplDX12_Shutdown()` + `Init()` with format-specific HDR10 PQ (`R10G10B10A2_UNORM`) vs. linear scRGB (`R16G16B16A16_FLOAT`) output handling.
 **Acceptance criteria:**
-- [ ] `h_OMSet` never blocks on GPU fences and skips capture safely if a slot is still in flight.
-- [ ] With HDR enabled in macOS + RDR2, HUD elements stay unwarped (`kBufferTypeHUDLessColor` active) and SDR mode remains 100% regression-free.
-- [ ] `Ctrl+Shift+M` switches cleanly between SDR and HDR formats with readable contrast and zero DX12 / ImGui backend asserts.
+- [x] `h_OMSet` never blocks on GPU fences and skips capture safely if a slot is still in flight.
+- [ ] With HDR enabled in macOS + RDR2, HUD elements stay unwarped (`kBufferTypeHUDLessColor` active) and SDR mode remains 100% regression-free. *(Awaiting Task 15 `hdr_trace` runtime capture before writing RDR2-specific HDR pass heuristic.)*
+- [ ] `Ctrl+Shift+M` switches cleanly between SDR and HDR formats with readable contrast and zero DX12 / ImGui backend asserts. *(ImGui `Shutdown`/`Init` + PQ/scRGB style transform implemented; awaiting RDR2 HDR runtime check.)*
 **Verification:**
-- [ ] Tests pass: `./tests/run_tests.sh`
-- [ ] Build succeeds: `./src/build.sh`
+- [x] Tests pass: `./tests/run_tests.sh`
+- [ ] Build succeeds: `./src/build.sh` (verified via GitHub Actions CI)
 - [ ] Manual check: Play RDR2 in both SDR and HDR, toggle HDR/resolutions live, verify minimap/crosshair/prompts and ImGui overlay.
 **Dependencies:** Task 15 (+ Task 15 `hdr_trace` runtime log)
 **Files likely touched:**

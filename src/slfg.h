@@ -10,7 +10,7 @@ extern "C" {
 
 typedef void (*SlfgOverlayFn)(void *swapchain, void *queue);
 typedef void (*SlfgFlickFn)(int *dx, int *dy);
-typedef int  (*SlfgAutoEvalFn)(double workMs, int upscalerActive, int *outReason);
+typedef int  (*SlfgAutoEvalFn)(double rawIntervalMs, double sleepMs, int *outReason);
 
 void slfg_set_logger(void (*f)(const char *));
 void slfg_set_overlay_cb(SlfgOverlayFn fn);

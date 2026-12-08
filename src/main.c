@@ -7,12 +7,25 @@
 #include "input_guard.h"
 #include "log.h"
 #include "menu.h"
+#include "pure_dynamic_fg.h"
 #include "slfg.h"
 #include "upscaler.h"
 
 void version_proxy_init(void);
 
 static wchar_t gDir[1024];
+static PureDynamicFg gDynFg;
+static SRWLOCK dynLock = SRWLOCK_INIT;
+
+static int auto_eval_cb(double rawIntervalMs, double sleepMs, int *outReason) {
+    double nowMs = (double)GetTickCount64();
+    int minFps = __atomic_load_n(&fgset.auto_min_fps, __ATOMIC_ACQUIRE);
+    int maxFps = __atomic_load_n(&fgset.auto_max_fps, __ATOMIC_ACQUIRE);
+    AcquireSRWLockExclusive(&dynLock);
+    int allow = pure_dynamic_fg_step(&gDynFg, rawIntervalMs, sleepMs, minFps, maxFps, nowMs, outReason);
+    ReleaseSRWLockExclusive(&dynLock);
+    return allow;
+}
 
 static DWORD WINAPI watch_modules(void *unused) {
     (void)unused;
@@ -76,6 +89,9 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, void *res) {
     dxgi_hooks_init(gDir);
     dxgi_hooks_set_module_cb(input_guard_on_module);
     input_guard_install();
+    pure_dynamic_fg_init(&gDynFg);
+    slfg_set_auto_eval_cb(auto_eval_cb);
+    slfg_set_flick_cb(input_guard_consume_mouse_delta);
     menu_register();
 
     HANDLE th = CreateThread(NULL, 0, watch_modules, NULL, 0, NULL);

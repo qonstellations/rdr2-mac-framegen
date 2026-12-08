@@ -4,11 +4,13 @@
 #include <windows.h>
 #include <d3d12.h>
 #include <dxgi1_4.h>
+#include <cmath>
 #include <cstdio>
 #include "imgui.h"
 #include "imgui_impl_win32.h"
 #include "imgui_impl_dx12.h"
 #include "config.h"
+#include "hudless.h"
 #include "input_guard.h"
 #include "menu.h"
 #include "slfg.h"
@@ -41,6 +43,8 @@ static ID3D12GraphicsCommandList *list;
 static ID3D12Fence *fence;
 static HANDLE fenceEvt;
 static UINT64 fenceVal[3], fenceN;
+static DXGI_FORMAT menuFmt = DXGI_FORMAT_UNKNOWN;
+static ImVec4 baseColors[ImGuiCol_COUNT];
 
 static void ensure_msg_lock(void) {
     if (InterlockedCompareExchange(&msgLockInit, 1, 0) == 0) {
@@ -111,6 +115,41 @@ static void ensure_wnd_hook(IDXGISwapChain *sc) {
     oWndProc = (WNDPROC)SetWindowLongPtrW(wnd, GWLP_WNDPROC, (LONG_PTR)wnd_proc);
 }
 
+static float srgb_to_lin(float c) {
+    return c <= 0.04045f ? (c / 12.92f) : powf((c + 0.055f) / 1.055f, 2.4f);
+}
+
+static float lin_to_pq(float l) {
+    if (l <= 0.0f) return 0.0f;
+    const float m1 = 2610.0f / 16384.0f, m2 = 2523.0f / 4096.0f * 128.0f;
+    const float c1 = 3424.0f / 4096.0f, c2 = 2413.0f / 4096.0f * 32.0f, c3 = 2392.0f / 4096.0f * 32.0f;
+    float lp = powf(l, m1);
+    return powf((c1 + c2 * lp) / (1.0f + c3 * lp), m2);
+}
+
+static void apply_style_for_format(DXGI_FORMAT fmt) {
+    ImGuiStyle &st = ImGui::GetStyle();
+    for (int i = 0; i < ImGuiCol_COUNT; i++) {
+        ImVec4 c = baseColors[i];
+        if (fmt == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+            // scRGB linear Rec.709 (1.0 = 80 nits); target ~200 nits paper white.
+            c.x = srgb_to_lin(c.x) * 2.5f;
+            c.y = srgb_to_lin(c.y) * 2.5f;
+            c.z = srgb_to_lin(c.z) * 2.5f;
+        } else if (fmt == DXGI_FORMAT_R10G10B10A2_UNORM) {
+            // HDR10 ST.2084 PQ Rec.2020; convert Rec.709 linear -> Rec.2020 at ~200 nits.
+            float r = srgb_to_lin(c.x), g = srgb_to_lin(c.y), b = srgb_to_lin(c.z);
+            float r2020 = (0.6274f * r + 0.3293f * g + 0.0433f * b) * (200.0f / 10000.0f);
+            float g2020 = (0.0691f * r + 0.9195f * g + 0.0114f * b) * (200.0f / 10000.0f);
+            float b2020 = (0.0164f * r + 0.0880f * g + 0.8956f * b) * (200.0f / 10000.0f);
+            c.x = lin_to_pq(r2020);
+            c.y = lin_to_pq(g2020);
+            c.z = lin_to_pq(b2020);
+        }
+        st.Colors[i] = c;
+    }
+}
+
 static bool init_imgui(IDXGISwapChain3 *sc, ID3D12Resource *bb) {
     ID3D12Device *dev = nullptr;
     if (FAILED(bb->GetDevice(IID_PPV_ARGS(&dev))) || !dev) return false;
@@ -143,11 +182,40 @@ static bool init_imgui(IDXGISwapChain3 *sc, ID3D12Resource *bb) {
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     io.FontGlobalScale = sd.BufferDesc.Height >= 1400 ? 1.6f : 1.3f;
     ImGui::StyleColorsDark();
+    for (int i = 0; i < ImGuiCol_COUNT; i++) baseColors[i] = ImGui::GetStyle().Colors[i];
+
+    DXGI_FORMAT fmt = bb->GetDesc().Format;
     ImGui_ImplWin32_Init(wnd);
-    ImGui_ImplDX12_Init(dev, 3, bb->GetDesc().Format, srvHeap,
+    ImGui_ImplDX12_Init(dev, 3, fmt, srvHeap,
+                        srvHeap->GetCPUDescriptorHandleForHeapStart(),
+                        srvHeap->GetGPUDescriptorHandleForHeapStart());
+    menuFmt = fmt;
+    apply_style_for_format(fmt);
+    dev->Release();
+    return true;
+}
+
+static bool ensure_menu_format(ID3D12Resource *bb) {
+    DXGI_FORMAT cur = bb->GetDesc().Format;
+    if (cur == menuFmt) return true;
+    for (int s = 0; s < 3; s++) {
+        if (fence->GetCompletedValue() < fenceVal[s]) {
+            fence->SetEventOnCompletion(fenceVal[s], fenceEvt);
+            if (WaitForSingleObject(fenceEvt, 500) != WAIT_OBJECT_0) {
+                ResetEvent(fenceEvt);
+                return false;
+            }
+        }
+    }
+    ID3D12Device *dev = nullptr;
+    if (FAILED(bb->GetDevice(IID_PPV_ARGS(&dev))) || !dev) return false;
+    ImGui_ImplDX12_Shutdown();
+    ImGui_ImplDX12_Init(dev, 3, cur, srvHeap,
                         srvHeap->GetCPUDescriptorHandleForHeapStart(),
                         srvHeap->GetGPUDescriptorHandleForHeapStart());
     dev->Release();
+    menuFmt = cur;
+    apply_style_for_format(cur);
     return true;
 }
 
@@ -209,17 +277,18 @@ static void draw_ui(void) {
 
     if (ImGui::CollapsingHeader("Diagnostics (1-shot -> ngxlog.txt)")) {
         if (ImGui::Button("Capture 1-Frame HDR Trace")) {
-            __atomic_store_n(&fgset.hdr_trace, 1, __ATOMIC_RELEASE);
-            config_save();
+            snap.hdr_trace = 1;
+            changed = true;
         }
         ImGui::SameLine();
         if (ImGui::Button("Capture Scope Trace (3s)")) {
-            __atomic_store_n(&fgset.scope_trace, 1, __ATOMIC_RELEASE);
-            config_save();
+            hudless_arm_scope_delay(180);
+            snap.scope_trace = 1;
+            changed = true;
         }
         if (ImGui::Button("Run 3x/4x Capability Probe")) {
-            __atomic_store_n(&fgset.mfg_probe, 1, __ATOMIC_RELEASE);
-            config_save();
+            snap.mfg_probe = 1;
+            changed = true;
         }
     }
 
@@ -305,7 +374,7 @@ extern "C" void menu_present(void *swapchain, void *queue) {
         failed = !ready;
     }
     sc->Release();
-    if (failed) {
+    if (failed || !ensure_menu_format(bb)) {
         bb->Release();
         return;
     }
