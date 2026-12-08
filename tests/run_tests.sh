@@ -27,4 +27,12 @@ $CXX $CXXFLAGS tests/test_stability.cpp tests/.bin/pure_ring.o tests/.bin/pure_l
 
 $CC $CFLAGS -std=c11 -fshort-wchar tests/test_fsr2_abi.c -o tests/.bin/test_fsr2_abi
 ./tests/.bin/test_fsr2_abi
+
+$CC $CFLAGS -c src/pure_dynamic_fg.c -o tests/.bin/pure_dynamic_fg.o
+$CXX $CXXFLAGS tests/test_dynamic_fg.cpp tests/.bin/pure_dynamic_fg.o -lm -o tests/.bin/test_dynamic_fg
+./tests/.bin/test_dynamic_fg
+
+$CC $CFLAGS -c src/pure_camera.c -o tests/.bin/pure_camera.o
+$CXX $CXXFLAGS tests/test_camera_math.cpp tests/.bin/pure_camera.o -lm -o tests/.bin/test_camera_math
+./tests/.bin/test_camera_math
 rm -rf tests/.bin
