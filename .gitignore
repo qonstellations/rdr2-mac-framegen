@@ -7,3 +7,4 @@ rdr2-framegen-files/
 .DS_Store
 release/
 imgui/
+tests/.bin/
