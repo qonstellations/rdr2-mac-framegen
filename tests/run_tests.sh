@@ -24,4 +24,7 @@ $CC $CFLAGS -c src/pure_fifo.c -o tests/.bin/pure_fifo.o
 $CC $CFLAGS -c src/config.c -o tests/.bin/config.o
 $CXX $CXXFLAGS tests/test_stability.cpp tests/.bin/pure_ring.o tests/.bin/pure_logcache.o tests/.bin/pure_rtv.o tests/.bin/pure_fifo.o tests/.bin/config.o -pthread -o tests/.bin/test_stability
 ./tests/.bin/test_stability
+
+$CC $CFLAGS -std=c11 -fshort-wchar tests/test_fsr2_abi.c -o tests/.bin/test_fsr2_abi
+./tests/.bin/test_fsr2_abi
 rm -rf tests/.bin

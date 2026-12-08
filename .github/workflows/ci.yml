@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install host test compilers and MinGW-w64
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang mingw-w64 binutils-mingw-w64-x86-64
+
+      - name: Run host unit & ABI tests (ASan + UBSan)
+        run: CC=clang CXX=clang++ ./tests/run_tests.sh
+
+      - name: Fetch Streamline v2.14.16 headers and Dear ImGui v1.91.9
+        run: |
+          git clone --depth 1 --branch v2.14.16 https://github.com/NVIDIA-RTX/Streamline.git streamline/src
+          git clone --depth 1 --branch v1.91.9 https://github.com/ocornut/imgui.git imgui
+
+      - name: Build version.dll (-Wall -Wextra -Werror)
+        run: ./src/build.sh
+
+      - name: Verify static linkage and forwarded exports
+        run: |
+          test -f src/version.dll
+          IMPORTS="$(x86_64-w64-mingw32-objdump -p src/version.dll | grep 'DLL Name:' || true)"
+          echo "$IMPORTS"
+          if echo "$IMPORTS" | grep -qiE 'libgcc|libstdc\+\+|libwinpthread'; then
+            echo "ERROR: unexpected MinGW runtime DLL dependency"
+            exit 1
+          fi
+          EXPORTS="$(x86_64-w64-mingw32-objdump -p src/version.dll)"
+          for sym in GetFileVersionInfoA GetFileVersionInfoW GetFileVersionInfoSizeA GetFileVersionInfoSizeW VerQueryValueA VerQueryValueW; do
+            echo "$EXPORTS" | grep -q "$sym" || { echo "Missing export $sym"; exit 1; }
+          done
+
+      - name: Upload built version.dll artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rdr2-mac-framegen-version-dll
+          path: src/version.dll
