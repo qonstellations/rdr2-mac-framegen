@@ -1,27 +1,30 @@
-// slfg.h: C interface to slfg.cpp (frame generation through NVIDIA Streamline).
+// slfg.h: C interface to slfg.cpp (Streamline DLSS-G + Reflex + PCL bridge).
 #pragma once
+#include <stdint.h>
 #include <wchar.h>
+#include "upscaler.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
-void slfg_set_logger(void (*f)(const char *));
-int slfg_startup(const wchar_t *dir);      // 1 if Streamline is loaded and running
-int slfg_active(void);
-void slfg_set_device(void *d3d12Device);
-void *slfg_wrap_factory(void *factory);    // returns Streamline's proxy (or the input)
-void slfg_dlss_frame(void *cmdlist, void *depth, void *mvecs, unsigned depthW, unsigned depthH,
-                     unsigned mvW, unsigned mvH, unsigned outW, unsigned outH,
-                     float jitterX, float jitterY, float mvScaleX, float mvScaleY,
-                     int depthInverted, int reset);
-void slfg_dlss_paused(int paused);
-void hudless_present(void *backbuffer);   // in ngxlog.c
 
-// menu.cpp: settings (framegen.ini) and the Ctrl+Shift+M menu
-typedef struct { int framegen, native, hudfix; } FgSettings;
-extern FgSettings fgset;
-void menu_load(const wchar_t *dir);
-void menu_present(void *swapchain, void *queue);  // draws the menu if open
-void *hudless_take(void);                 // in ngxlog.c: this frame's HUD-free copy, or NULL
+typedef void (*SlfgOverlayFn)(void *swapchain, void *queue);
+typedef void (*SlfgFlickFn)(int *dx, int *dy);
+typedef int  (*SlfgAutoEvalFn)(double workMs, int upscalerActive, int *outReason);
+
+void slfg_set_logger(void (*f)(const char *));
+void slfg_set_overlay_cb(SlfgOverlayFn fn);
+void slfg_set_flick_cb(SlfgFlickFn fn);
+void slfg_set_auto_eval_cb(SlfgAutoEvalFn fn);
+
+int  slfg_startup(const wchar_t *dir);
+int  slfg_active(void);
+void slfg_set_device(void *d3d12Device);
+void *slfg_wrap_factory(void *factory);
+void slfg_on_frame(const UpscalerFrame *f);
+void slfg_dlss_paused(int paused);
+void slfg_attach_hudless(uint32_t frame_id, void *hudless_tex);
+
 #ifdef __cplusplus
 }
 #endif

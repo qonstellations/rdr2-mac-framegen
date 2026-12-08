@@ -9,32 +9,10 @@
 #include "imgui.h"
 #include "imgui_impl_win32.h"
 #include "imgui_impl_dx12.h"
+#include "config.h"
 #include "slfg.h"
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
-
-FgSettings fgset = { 1, 0, 1 };  // frame gen on, game's own DLSS resolution, HUD fix on
-static wchar_t iniPath[1100];
-
-extern "C" void menu_load(const wchar_t *dir) {
-    swprintf(iniPath, 1100, L"%ls\\framegen.ini", dir);
-    FILE *f = _wfopen(iniPath, L"r");
-    if (!f) return;
-    char k[32]; int v;
-    while (fscanf(f, " %31[^=]=%d", k, &v) == 2) {
-        if (!strcmp(k, "framegen")) fgset.framegen = !!v;
-        else if (!strcmp(k, "native")) fgset.native = !!v;
-        else if (!strcmp(k, "hudfix")) fgset.hudfix = !!v;
-    }
-    fclose(f);
-}
-static void save(void) {
-    FILE *f = _wfopen(iniPath, L"w");
-    if (!f) return;
-    fprintf(f, "framegen=%d\nnative=%d\n", fgset.framegen, fgset.native);
-    if (!fgset.hudfix) fprintf(f, "hudfix=0\n");  // debugging only; not in the menu
-    fclose(f);
-}
 
 static CRITICAL_SECTION lock;  // window messages arrive on another thread than Present
 static volatile bool ready, open;
@@ -64,8 +42,13 @@ static bool init(IDXGISwapChain3 *sc, ID3D12Resource *bb) {
     DXGI_SWAP_CHAIN_DESC sd;
     sc->GetDesc(&sd);
     wnd = sd.OutputWindow;
-    D3D12_DESCRIPTOR_HEAP_DESC hd{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE };
-    D3D12_DESCRIPTOR_HEAP_DESC rd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1 };
+    D3D12_DESCRIPTOR_HEAP_DESC hd{};
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    hd.NumDescriptors = 1;
+    hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    D3D12_DESCRIPTOR_HEAP_DESC rd{};
+    rd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+    rd.NumDescriptors = 1;
     dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&srvHeap));
     dev->CreateDescriptorHeap(&rd, IID_PPV_ARGS(&rtvHeap));
     dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence));
@@ -92,19 +75,22 @@ static void draw(void) {
     ImGui::SetNextWindowPos(ImVec2(60, 60), ImGuiCond_FirstUseEver);
     ImGui::Begin("Frame Generation", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollbar);
     bool changed = false;
-    bool fg = fgset.framegen, nat = fgset.native;
+    bool fg = fgset.fg_mode != FG_MODE_OFF, nat = fgset.native != 0;
     changed |= ImGui::Checkbox("Frame generation", &fg);
     changed |= ImGui::Checkbox("Native resolution (no upscaling)", &nat);
     ImGui::TextDisabled("  Takes effect after restarting the game.");
     ImGui::Separator();
     ImGui::TextDisabled("Ctrl+Shift+M to close. Arrow keys + Space, or the mouse.");
     ImGui::End();
-    if (changed) { fgset.framegen = fg; fgset.native = nat; save(); }
+    if (changed) {
+        fgset.fg_mode = fg ? FG_MODE_ON : FG_MODE_OFF;
+        fgset.native = nat ? 1 : 0;
+        config_save();
+    }
 }
 
 extern "C" void menu_present(void *swapchain, void *queue) {
-    static bool keyWas, failed, first = true;
-    if (first) { first = false; open = getenv("FG_MENU_OPEN") != nullptr; }  // for testing without a keyboard
+    static bool keyWas, failed;
     bool key = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_SHIFT) & 0x8000) && (GetAsyncKeyState('M') & 0x8000);
     if (key && !keyWas) open = !open;
     keyWas = key;
@@ -154,4 +140,8 @@ extern "C" void menu_present(void *swapchain, void *queue) {
     q->ExecuteCommandLists(1, (ID3D12CommandList **)&list);
     q->Signal(fence, fenceVal[s] = ++fenceN);
     bb->Release();
+}
+
+extern "C" void menu_register(void) {
+    slfg_set_overlay_cb(menu_present);
 }

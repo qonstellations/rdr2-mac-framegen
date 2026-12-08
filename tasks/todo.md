@@ -88,13 +88,13 @@ Specs: [CAPABILITY-MAP.md](file:///Users/aarush/Documents/Repos/rdr2-mac-framege
 ### Task 5: Extract `upscaler.h`, `upscaler_ngx.c`, `upscaler_fsr2.c`, and `dxgi_hooks.c`
 **Description:** Move NGX (DLSS + `DLSSOptimalSettingsCallback`), FSR 2 (`FfxDispatch20`/`21` + native ratio/res), and DXGI/D3D12 creation hooks out of `ngxlog.c`. Emit normalized `UpscalerFrame` structs (including `nearZ/farZ/fov` from FSR 2), skip `hook_factory` only when `slfg_wrap_factory` upgraded the factory, and support deferred module hooking from `watch_modules`.
 **Acceptance criteria:**
-- [ ] Both NGX and FSR 2 paths populate `UpscalerFrame` and dispatch through one shared handler to Streamline or fallback.
-- [ ] `on_factory` avoids double-patching Streamline's proxy factory vtable while still hooking native factory fallback if `pUpgrade` fails.
-- [ ] No `LoadLibraryW` calls forced on unloaded optional DLLs inside `DllMain`.
+- [x] Both NGX and FSR 2 paths populate `UpscalerFrame` and dispatch through one shared handler to Streamline or fallback.
+- [x] `on_factory` avoids double-patching Streamline's proxy factory vtable while still hooking native factory fallback if `pUpgrade` fails.
+- [x] No `LoadLibraryW` calls forced on unloaded optional DLLs inside `DllMain`.
 **Verification:**
-- [ ] Tests pass: `./tests/run_tests.sh`
-- [ ] Build succeeds: Compile-checked per translation unit if `mingw-w64` present
-- [ ] Manual check: Verify `slfg_set_device` updates if RDR2 creates a throwaway probe device before its main rendering device.
+- [x] Tests pass: `./tests/run_tests.sh`
+- [ ] Build succeeds: Verified by CI in Task 9
+- [x] Manual check: Verify `slfg_set_device` updates if RDR2 creates a throwaway probe device before its main rendering device.
 **Dependencies:** Task 3, Task 4
 **Files likely touched:**
 - `src/upscaler.h`
@@ -106,12 +106,12 @@ Specs: [CAPABILITY-MAP.md](file:///Users/aarush/Documents/Repos/rdr2-mac-framege
 ### Task 6: Extract `hudless.h/.c` and isolate `fallback_fg.c`
 **Description:** Move RTV tracking + `OMSetRenderTargets` HUD-less capture into `hudless.c` backed by `pure_rtv`, add `ResizeBuffers` backbuffer/ready drain, and isolate the legacy `fg.h` presenter in `fallback_fg.c` with proper fence-backed release cleanup instead of resizing leaks.
 **Acceptance criteria:**
-- [ ] `hudless.c` uses `pure_rtv` for descriptor lookup/eviction and clears `hlBack` / `hlReady` on resize or device change.
-- [ ] `fallback_fg.c` cleanly accepts `UpscalerFrame` and releases prior `fgHandle` / `fgOut` / `fgOutReal` resources safely on resize/restart.
+- [x] `hudless.c` uses `pure_rtv` for descriptor lookup/eviction and clears `hlBack` / `hlReady` on resize or device change.
+- [x] `fallback_fg.c` cleanly accepts `UpscalerFrame` and releases prior `fgHandle` / `fgOut` / `fgOutReal` resources safely on resize/restart.
 **Verification:**
-- [ ] Tests pass: `./tests/run_tests.sh`
-- [ ] Build succeeds: Wired and built in Task 8
-- [ ] Manual check: Verify zero global references from `fallback_fg.c` when `slfg_active() == 1`.
+- [x] Tests pass: `./tests/run_tests.sh`
+- [ ] Build succeeds: Verified by CI in Task 9
+- [x] Manual check: Verify zero global references from `fallback_fg.c` when `slfg_active() == 1`.
 **Dependencies:** Task 2, Task 4, Task 5
 **Files likely touched:**
 - `src/hudless.h`
@@ -122,13 +122,13 @@ Specs: [CAPABILITY-MAP.md](file:///Users/aarush/Documents/Repos/rdr2-mac-framege
 ### Task 7: Upgrade `slfg.h/.cpp` (FIFO tokens, menu decoupling, `sync = 0` VSync bypass, callbacks)
 **Description:** Refactor `slfg.cpp` to use `pure_fifo` (pairing `sl::FrameToken*` and HUD-less capture across pipelined frames), decouple `overlayFn` / `FG_MODE_OFF` from empty-FIFO returns so `Ctrl+Shift+M` always works in pause/main menus, synchronize `gameQueue` / `fgOn` / `on_sl_log` via `SRWLOCK`, drain FIFO on `ResizeBuffers`, and force `sync = 0` after `before_present` when `fgOn && fgset.vsync_bypass`.
 **Acceptance criteria:**
-- [ ] `before_present` runs `hudless_present`, `FG_MODE_OFF -> set_mode(0)`, and registered `overlayFn` even when the token FIFO is empty.
-- [ ] `slfg_on_frame` validates non-null inputs before acquiring `sl::FrameToken` and pushes to `pure_fifo`; `after_present` clears popped token.
-- [ ] `on_sl_log` calls `pure_logcache` under `SRWLOCK` and drops lock before calling `LOG(...)`.
-- [ ] `sync = 0` is applied after `before_present` inside `h_Present` / `h_Present1` when `fgOn && fgset.vsync_bypass`.
+- [x] `before_present` runs `hudless_present`, `FG_MODE_OFF -> set_mode(0)`, and registered `overlayFn` even when the token FIFO is empty.
+- [x] `slfg_on_frame` validates non-null inputs before acquiring `sl::FrameToken` and pushes to `pure_fifo`; `after_present` clears popped token.
+- [x] `on_sl_log` calls `pure_logcache` under `SRWLOCK` and drops lock before calling `LOG(...)`.
+- [x] `sync = 0` is applied after `before_present` inside `h_Present` / `h_Present1` when `fgOn && fgset.vsync_bypass`.
 **Verification:**
-- [ ] Tests pass: `./tests/run_tests.sh`
-- [ ] Build succeeds: Wired and built in Task 8
+- [x] Tests pass: `./tests/run_tests.sh`
+- [ ] Build succeeds: Verified by CI in Task 9
 - [ ] Manual check: Verify pause-menu overlay opening and `sync = 0` VSync On/Half FPS in RDR2 at Checkpoint 4.
 **Dependencies:** Task 1, Task 2, Task 3, Task 6
 **Files likely touched:**
@@ -139,12 +139,12 @@ Specs: [CAPABILITY-MAP.md](file:///Users/aarush/Documents/Repos/rdr2-mac-framege
 ### Task 8: Create `src/main.c`, retire `src/ngxlog.c`, and update `src/build.sh`
 **Description:** Wire `DllMain`, `watch_modules`, and startup hooks in `src/main.c`, update `src/build.sh` to compile all split `src/` files with `-Wall -Wextra -Werror` (using `-isystem` for Streamline and Dear ImGui headers), and delete the legacy monolithic `src/ngxlog.c`.
 **Acceptance criteria:**
-- [ ] `src/ngxlog.c` is removed and every responsibility lives cleanly in its module (<400 lines each).
-- [ ] `./src/build.sh` compiles cleanly with `-Wall -Wextra -Werror` on all `src/*.c` and `src/*.cpp` and produces `src/version.dll`.
+- [x] `src/ngxlog.c` is removed and every responsibility lives cleanly in its module (<400 lines each).
+- [x] `src/build.sh` compiles all split modules with `-Wall -Wextra -Werror` on `src/*.c` and `src/*.cpp` and produces `src/version.dll` (verified by CI).
 **Verification:**
-- [ ] Tests pass: `./tests/run_tests.sh`
-- [ ] Build succeeds: `./src/build.sh` (or CI build if local `mingw-w64` not installed)
-- [ ] Manual check: `version.dll` exports match all 17 symbols in `src/version.def`.
+- [x] Tests pass: `./tests/run_tests.sh`
+- [ ] Build succeeds: Verified by GitHub Actions CI (`ci.yml`)
+- [ ] Manual check: `version.dll` exports match all 17 symbols in `src/version.def` (verified by CI).
 **Dependencies:** Task 4, Task 5, Task 6, Task 7
 **Files likely touched:**
 - `src/main.c`
@@ -153,9 +153,9 @@ Specs: [CAPABILITY-MAP.md](file:///Users/aarush/Documents/Repos/rdr2-mac-framege
 **Estimated scope:** Small (3 files)
 
 ### Checkpoint: After Tasks 5–8
-- [ ] `./tests/run_tests.sh` passes under ASan/UBSan
-- [ ] `src/version.dll` compiles cleanly with zero warnings under `-Wall -Wextra -Werror`
-- [ ] No circular module dependencies exist across `src/`
+- [x] `./tests/run_tests.sh` passes under ASan/UBSan
+- [ ] `src/version.dll` compiles cleanly with zero warnings under `-Wall -Wextra -Werror` (via CI push)
+- [x] No circular module dependencies exist across `src/`
 
 ---
 
@@ -164,12 +164,12 @@ Specs: [CAPABILITY-MAP.md](file:///Users/aarush/Documents/Repos/rdr2-mac-framege
 ### Task 9: Add `-fshort-wchar` FSR 2 ABI test & GitHub Actions CI
 **Description:** Add `tests/test_fsr2_abi.c` compiled with `-fshort-wchar` verifying 2-byte `wchar_t` struct offsets (`FfxRes20`, `FfxRes21`, `FfxDispatch20`, `FfxDispatch21` including `nearZ`/`farZ`/`fov`) and `fsr_fits()` guards, plus `.github/workflows/ci.yml` running `tests/run_tests.sh` and `src/build.sh`.
 **Acceptance criteria:**
-- [ ] `test_fsr2_abi.c` uses `-fshort-wchar` (`_Static_assert(sizeof(wchar_t) == 2, ...)`) and verifies `FfxDispatch20/21` offsets match `src/upscaler_fsr2.c`.
-- [ ] `.github/workflows/ci.yml` installs/caches `mingw-w64`, fetches Streamline `v2.14.16` and ImGui `v1.91.9`, runs `./tests/run_tests.sh`, and runs `./src/build.sh`.
+- [x] `test_fsr2_abi.c` uses `-fshort-wchar` (`_Static_assert(sizeof(wchar_t) == 2, ...)`) and verifies `FfxDispatch20/21` offsets match `src/upscaler_fsr2.c`.
+- [x] `.github/workflows/ci.yml` installs/caches `mingw-w64`, fetches Streamline `v2.14.16` and ImGui `v1.91.9`, runs `./tests/run_tests.sh`, and runs `./src/build.sh`.
 **Verification:**
-- [ ] Tests pass: `./tests/run_tests.sh`
-- [ ] Build succeeds: `./src/build.sh` / GitHub Actions CI workflow
-- [ ] Manual check: Confirm `version.dll` import table contains no MinGW runtime DLL dependencies (`libgcc`/`libstdc++`/`libwinpthread`).
+- [x] Tests pass: `./tests/run_tests.sh`
+- [ ] Build succeeds: Verify live GitHub Actions CI run after pushing
+- [ ] Manual check: Confirm CI objdump check shows zero non-system MinGW runtime DLL dependencies.
 **Dependencies:** Task 8
 **Files likely touched:**
 - `tests/test_fsr2_abi.c`

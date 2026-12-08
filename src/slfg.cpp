@@ -1,12 +1,11 @@
-// slfg.cpp: frame generation through NVIDIA Streamline (sl.dlss_g), the same
-// library Cyberpunk ships. Streamline owns presentation and pacing (proxy
-// swapchain + its own present thread); CrossOver/D3DMetal does the actual
-// interpolation behind NGX. We only feed it what RDR2 gives DLSS each frame.
-// Needs sl.interposer/common/dlss_g/reflex/pcl.dll next to version.dll.
+// slfg.cpp: frame generation through NVIDIA Streamline (sl.dlss_g + Reflex + PCL).
+// Streamline owns presentation/pacing via proxy factory & swapchain; D3DMetal runs
+// Apple's MetalFX frame interpolator underneath.
 #include <windows.h>
 #include <d3d12.h>
 #include <dxgi1_4.h>
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <sl.h>
@@ -15,13 +14,20 @@
 #include <sl_reflex.h>
 #include <sl_pcl.h>
 #include <sl_matrix_helpers.h>
+#include "config.h"
+#include "hooks.h"
+#include "hudless.h"
+#include "pure_core.h"
 #include "slfg.h"
 
 static void (*logf_)(const char *);
 static void LOG(const char *fmt, ...) {
     if (!logf_) return;
     char b[600];
-    va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(b, sizeof b, fmt, ap);
+    va_end(ap);
     logf_(b);
 }
 
@@ -42,42 +48,78 @@ static PFun_slReflexSleep *pReflexSleep;
 static PFun_slPCLSetMarker *pMarker;
 
 static const sl::ViewportHandle viewport{0u};
-static sl::FrameToken *token;  // frame being built (set at frame start)
 static uint32_t frameIndex;
 static int fgOn, wantOn = 1, supported = 1;
-static LONG presents, dlssFrames, missed, onAt;  // dlssFrames: DLSS evaluates since the last present
+static int autoDisabled, autoReason;
+static LONG missed, presents, onAt;
+static void *activeDevice;
 
-// Streamline repeats some harmless messages every frame (missing CrossOver NVAPI
-// functions), which would grow the log by ~80 MB an hour. Each distinct message
-// (by source file:line) is logged 3 times, then hidden.
+static SRWLOCK logCacheLock = SRWLOCK_INIT;
+static PureLogCache slLogCache;
+static LONG logCacheInit;
+
+static SRWLOCK fifoLock = SRWLOCK_INIT;
+static PureFrameFifo tokenFifo;
+static LONG fifoInit;
+
+static SRWLOCK queueLock = SRWLOCK_INIT;
+static SRWLOCK modeLock = SRWLOCK_INIT;
+static ID3D12CommandQueue *gameQueue;
+static void *gameSc;
+static void *oPresent, *oPresent1, *oResize, *oResize1, *oFullscreen;
+
+static SlfgOverlayFn overlayCb;
+static SlfgFlickFn flickCb;
+static SlfgAutoEvalFn autoEvalCb;
+
+static LARGE_INTEGER qpf, lastEvalQpc, lastPresQpc;
+static LONG qpfInit;
+static double presFrameMs = 16.6, evalFrameMs = 33.3;
+
+static void ensure_sl_sync(void) {
+    if (InterlockedCompareExchange(&logCacheInit, 1, 0) == 0) pure_logcache_init(&slLogCache);
+    if (InterlockedCompareExchange(&fifoInit, 1, 0) == 0) pure_fifo_init(&tokenFifo);
+    if (InterlockedCompareExchange(&qpfInit, 1, 0) == 0) QueryPerformanceFrequency(&qpf);
+}
+
+// Streamline repeats missing CrossOver NVAPI warnings every frame (~80 MB/hr).
+// Bounded 128-slot cache caps each distinct location to 3 prints and suppresses overflow.
 static void on_sl_log(sl::LogType type, const char *msg) {
-    if (type == sl::LogType::eInfo) return;  // warnings and errors only
-    const char *p = msg;
-    while (*p == '[') { const char *e = strchr(p, ']'); if (!e) break; p = e + 1; }  // skip [time][streamline][level][tid][uptime]
-    unsigned h = 2166136261u;
-    for (const char *q = p; *q && *q != '['; q++) h = (h ^ (unsigned char)*q) * 16777619u;  // "file.cpp:123"
-    static unsigned seen[128], count[128];
-    unsigned i = h % 128;
-    while (seen[i] && seen[i] != h) i = (i + 1) % 128;  // ponytail: 128 distinct messages max, then all repeat-log
-    seen[i] = h;
-    if (++count[i] > 3) return;
-    if (count[i] == 3) { LOG("SL %s (3rd time, further repeats not logged): %.*s", type == sl::LogType::eError ? "ERROR" : "warn",
-                             (int)strcspn(p, "\r\n"), p); return; }
-    LOG("SL %s: %.*s", type == sl::LogType::eError ? "ERROR" : "warn", (int)strcspn(p, "\r\n"), p);
+    if (type == sl::LogType::eInfo || !msg) return;
+    ensure_sl_sync();
+    const char *stripped = msg;
+    uint32_t h = pure_logcache_hash(msg, &stripped);
+
+    AcquireSRWLockExclusive(&logCacheLock);
+    PureLogAction act = pure_logcache_record(&slLogCache, h);
+    ReleaseSRWLockExclusive(&logCacheLock);
+
+    const char *lvl = (type == sl::LogType::eError) ? "ERROR" : "warn";
+    int len = (int)strcspn(stripped, "\r\n");
+    if (act == PURE_LOG_PRINT) {
+        LOG("SL %s: %.*s", lvl, len, stripped);
+    } else if (act == PURE_LOG_PRINT_FINAL) {
+        LOG("SL %s (3rd time, further repeats not logged): %.*s", lvl, len, stripped);
+    } else if (act == PURE_LOG_OVERFLOW_ONCE) {
+        LOG("SL log cache full (%u slots); suppressing uncached repeats", PURE_LOGCACHE_SLOTS);
+    }
 }
 
 extern "C" void slfg_set_logger(void (*f)(const char *)) { logf_ = f; }
-extern "C" int slfg_active(void) { return state == 1; }
+extern "C" void slfg_set_overlay_cb(SlfgOverlayFn fn) { __atomic_store_n(&overlayCb, fn, __ATOMIC_RELEASE); }
+extern "C" void slfg_set_flick_cb(SlfgFlickFn fn) { __atomic_store_n(&flickCb, fn, __ATOMIC_RELEASE); }
+extern "C" void slfg_set_auto_eval_cb(SlfgAutoEvalFn fn) { __atomic_store_n(&autoEvalCb, fn, __ATOMIC_RELEASE); }
+extern "C" int  slfg_active(void) { return __atomic_load_n(&state, __ATOMIC_ACQUIRE) == 1; }
 
-// Loads Streamline from `dir` (version.dll's folder). Safe to call repeatedly.
 extern "C" int slfg_startup(const wchar_t *dir) {
     if (state) return state == 1;
+    ensure_sl_sync();
     state = -1;
     wchar_t path[1100];
     swprintf(path, 1100, L"%ls\\sl.interposer.dll", dir);
     HMODULE m = slMod = LoadLibraryW(path);
     if (!m) { LOG("STREAMLINE not found (%ls) - using built-in presenting", path); return 0; }
-#define GET(var, name) var = (decltype(var))GetProcAddress(m, name)
+#define GET(var, name) var = (decltype(var))(uintptr_t)GetProcAddress(m, name)
     GET(pInit, "slInit"); GET(pSetDevice, "slSetD3DDevice"); GET(pSupported, "slIsFeatureSupported");
     GET(pUpgrade, "slUpgradeInterface"); GET(pNewToken, "slGetNewFrameToken");
     GET(pSetConstants, "slSetConstants"); GET(pSetTag, "slSetTagForFrame"); GET(pFeatureFn, "slGetFeatureFunction");
@@ -88,28 +130,27 @@ extern "C" int slfg_startup(const wchar_t *dir) {
     static const wchar_t *paths[1];
     static wchar_t dirCopy[1024];
     wcsncpy(dirCopy, dir, 1023);
+    dirCopy[1023] = L'\0';
     paths[0] = dirCopy;
     sl::Preferences pref{};
     pref.logLevel = sl::LogLevel::eDefault;
     pref.pathsToPlugins = paths;
     pref.numPathsToPlugins = 1;
-    // No pathToLogsAndData: no sl.log file; Streamline's warnings/errors go to ngxlog.txt.
     pref.logMessageCallback = on_sl_log;
     pref.flags = sl::PreferenceFlags::eDisableCLStateTracking | sl::PreferenceFlags::eUseManualHooking |
                  sl::PreferenceFlags::eUseFrameBasedResourceTagging;
     pref.featuresToLoad = features;
     pref.numFeaturesToLoad = 3;
     pref.renderAPI = sl::RenderAPI::eD3D12;
-    pref.applicationId = 231313132;  // NVIDIA's sample/test id; NGX features need one
+    pref.applicationId = 231313132;
     sl::Result r = pInit(pref, sl::kSDKVersion);
     if (r != sl::Result::eOk) { LOG("STREAMLINE slInit failed (%d)", (int)r); return 0; }
 
     LOG("STREAMLINE initialized");
-    state = 1;
+    __atomic_store_n(&state, 1, __ATOMIC_RELEASE);
     return 1;
 }
 
-// Feature functions only exist once Streamline has a device (slSetD3DDevice).
 static void get_feature_functions(void) {
     void *f = nullptr;
     if (pFeatureFn(sl::kFeatureDLSS_G, "slDLSSGSetOptions", f) == sl::Result::eOk) pDLSSGSetOptions = (PFun_slDLSSGSetOptions *)f;
@@ -117,15 +158,14 @@ static void get_feature_functions(void) {
     if (pFeatureFn(sl::kFeatureReflex, "slReflexSetOptions", f) == sl::Result::eOk) pReflexSetOptions = (PFun_slReflexSetOptions *)f;
     if (pFeatureFn(sl::kFeatureReflex, "slReflexSleep", f) == sl::Result::eOk) pReflexSleep = (PFun_slReflexSleep *)f;
     if (pFeatureFn(sl::kFeaturePCL, "slPCLSetMarker", f) == sl::Result::eOk) pMarker = (PFun_slPCLSetMarker *)f;
-    LOG("STREAMLINE functions: DLSS-G options %p state %p, reflex %p/%p, markers %p", (void *)pDLSSGSetOptions,
-        (void *)pDLSSGGetState, (void *)pReflexSetOptions, (void *)pReflexSleep, (void *)pMarker);
+    LOG("STREAMLINE functions: DLSS-G options %p state %p, reflex %p/%p, markers %p",
+        (void *)pDLSSGSetOptions, (void *)pDLSSGGetState,
+        (void *)pReflexSetOptions, (void *)pReflexSleep, (void *)pMarker);
 }
 
-// Called with the game's real D3D12 device (from its first DLSS init).
 extern "C" void slfg_set_device(void *device) {
-    static void *done;
-    if (state != 1 || !device || device == done) return;
-    done = device;
+    if (state != 1 || !device || device == activeDevice) return;
+    activeDevice = device;
     sl::Result r = pSetDevice(device);
     ID3D12Device *d = (ID3D12Device *)device;
     LUID luid = d->GetAdapterLuid();
@@ -133,65 +173,116 @@ extern "C" void slfg_set_device(void *device) {
     ai.deviceLUID = (uint8_t *)&luid;
     ai.deviceLUIDSizeInBytes = sizeof luid;
     sl::Result s = pSupported(sl::kFeatureDLSS_G, ai);
-    LOG("STREAMLINE device %p set (%d); DLSS-G supported: %s (%d)", device, (int)r,
-        s == sl::Result::eOk ? "YES" : "NO", (int)s);
+    LOG("STREAMLINE device %p set (%d); DLSS-G supported: %s (%d)",
+        device, (int)r, s == sl::Result::eOk ? "YES" : "NO", (int)s);
     if (s != sl::Result::eOk) wantOn = supported = 0;
+    else { supported = 1; wantOn = 1; }
     get_feature_functions();
     if (pReflexSetOptions) {
         sl::ReflexOptions ro{};
-        ro.mode = sl::ReflexMode::eLowLatency;  // DLSS-G requires Reflex
+        ro.mode = sl::ReflexMode::eLowLatency;
         LOG("STREAMLINE reflex low-latency -> %d", (int)pReflexSetOptions(ro));
     }
 }
 
 static void set_mode(int on) {
-    if (!pDLSSGSetOptions) return;
-    sl::DLSSGOptions o{};
-    o.mode = on ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff;
-    o.numFramesToGenerate = 1;
-    sl::Result r = pDLSSGSetOptions(viewport, o);
-    if (on != fgOn) LOG("STREAMLINE frame generation %s -> %d", on ? "ON" : "OFF", (int)r);
-    if (on && !fgOn) onAt = presents;
-    fgOn = on;
+    AcquireSRWLockExclusive(&modeLock);
+    if (pDLSSGSetOptions) {
+        sl::DLSSGOptions o{};
+        o.mode = on ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff;
+        o.numFramesToGenerate = 1;
+        sl::Result r = pDLSSGSetOptions(viewport, o);
+        if (on != fgOn) LOG("STREAMLINE frame generation %s -> %d", on ? "ON" : "OFF", (int)r);
+        if (on && !fgOn) onAt = presents;
+        __atomic_store_n(&fgOn, on, __ATOMIC_RELEASE);
+    }
+    ReleaseSRWLockExclusive(&modeLock);
 }
 
-static void begin_frame(void) {  // new frame token + Reflex sleep + simulation markers
-    ++frameIndex;
-    if (pNewToken(token, &frameIndex) != sl::Result::eOk) { token = nullptr; return; }
-    if (pReflexSleep) pReflexSleep(*token);
-    if (pMarker) { pMarker(sl::PCLMarker::eSimulationStart, *token); }
+static void drain_tokens_and_hudless(void) {
+    AcquireSRWLockExclusive(&fifoLock);
+    pure_fifo_drain(&tokenFifo);
+    ReleaseSRWLockExclusive(&fifoLock);
+    hudless_on_resize();
 }
 
-// Per frame, from the game's DLSS evaluate: camera constants + depth/MV tags.
-extern "C" void slfg_dlss_frame(void *cmdlist, void *depth, void *mvecs, unsigned depthW, unsigned depthH,
-                                unsigned mvW, unsigned mvH, unsigned outW, unsigned outH,
-                                float jitterX, float jitterY, float mvScaleX, float mvScaleY,
-                                int depthInverted, int reset) {
-    if (state != 1) return;
-    begin_frame();  // one DLSS evaluate per game frame (verified in RDR2 logs) = one frame token
-    InterlockedIncrement(&dlssFrames);
-    if (!token) return;
-    if (pMarker) { pMarker(sl::PCLMarker::eSimulationEnd, *token); pMarker(sl::PCLMarker::eRenderSubmitStart, *token); }
+extern "C" void slfg_on_frame(const UpscalerFrame *f) {
+    if (state != 1 || !f || !f->cmdlist || !f->depth || !f->mvecs) return;
+    if (!f->depthW || !f->depthH || !f->mvW || !f->mvH || !f->outW || !f->outH) return;
 
-    // RDR2 gives DLSS no camera, so build one: vertical FOV 60 deg, near 0.15
-    // (RDR2's near plane), far 10000, reversed-Z perspective, row-vector form.
-    const float fov = 60.0f * 3.14159265f / 180.0f, nearZ = 0.15f, farZ = 10000.0f;
-    const float aspect = outH ? (float)outW / outH : 16.0f / 9.0f, f = 1.0f / tanf(fov / 2);
+    ensure_sl_sync();
+    LARGE_INTEGER tBefore{};
+    QueryPerformanceCounter(&tBefore);
+    double intervalMs = lastEvalQpc.QuadPart
+        ? (double)(tBefore.QuadPart - lastEvalQpc.QuadPart) * 1000.0 / (double)qpf.QuadPart
+        : 0.0;
+    lastEvalQpc = tBefore;
+
+    uint32_t fid = (uint32_t)InterlockedIncrement((volatile LONG *)&frameIndex);
+    sl::FrameToken *tok = nullptr;
+    if (pNewToken(tok, &fid) != sl::Result::eOk || !tok) return;
+
+    LARGE_INTEGER tSleepStart{}, tSleepEnd{};
+    QueryPerformanceCounter(&tSleepStart);
+    if (pReflexSleep) pReflexSleep(*tok);
+    QueryPerformanceCounter(&tSleepEnd);
+    double sleepMs = (double)(tSleepEnd.QuadPart - tSleepStart.QuadPart) * 1000.0 / (double)qpf.QuadPart;
+
+    if (pMarker) {
+        pMarker(sl::PCLMarker::eSimulationStart, *tok);
+        pMarker(sl::PCLMarker::eSimulationEnd, *tok);
+        pMarker(sl::PCLMarker::eRenderSubmitStart, *tok);
+    }
+
+    if (intervalMs > 0.0 && intervalMs < 250.0) {
+        double workMs = intervalMs - sleepMs;
+        if (workMs < 0.5) workMs = 0.5;
+        evalFrameMs = evalFrameMs * 0.9 + workMs * 0.1;
+    }
+
+    SlfgAutoEvalFn autoFn = __atomic_load_n(&autoEvalCb, __ATOMIC_ACQUIRE);
+    if (autoFn && intervalMs > 0.0) {
+        int rsn = 0;
+        int allow = autoFn(intervalMs - sleepMs, 1, &rsn);
+        __atomic_store_n(&autoDisabled, !allow, __ATOMIC_RELEASE);
+        __atomic_store_n(&autoReason, rsn, __ATOMIC_RELEASE);
+    }
+
+    int flickReset = 0;
+    SlfgFlickFn fcb = __atomic_load_n(&flickCb, __ATOMIC_ACQUIRE);
+    if (fcb && __atomic_load_n(&fgset.flick_reset, __ATOMIC_ACQUIRE)) {
+        int dx = 0, dy = 0;
+        fcb(&dx, &dy);
+        int thresh = __atomic_load_n(&fgset.flick_thresh, __ATOMIC_ACQUIRE);
+        if (thresh > 0 && ((double)dx * dx + (double)dy * dy) >= (double)thresh * thresh) flickReset = 1;
+    }
+
+    float fovDeg = __atomic_load_n(&fgset.dlss_fov, __ATOMIC_ACQUIRE);
+    if (!std::isfinite(fovDeg) || fovDeg < 50.0f || fovDeg > 110.0f) fovDeg = 60.0f;
+    float fov = (std::isfinite(f->fov) && f->fov > 0.05f && f->fov < 3.0f)
+        ? f->fov : (fovDeg * 3.14159265f / 180.0f);
+    float nearZ = (std::isfinite(f->nearZ) && std::isfinite(f->farZ) && f->nearZ > 0.001f && f->farZ > f->nearZ)
+        ? f->nearZ : 0.15f;
+    float farZ = (std::isfinite(f->nearZ) && std::isfinite(f->farZ) && f->nearZ > 0.001f && f->farZ > f->nearZ)
+        ? f->farZ : 10000.0f;
+
+    const float aspect = f->outH ? (float)f->outW / (float)f->outH : (16.0f / 9.0f);
+    const float fproj = 1.0f / tanf(fov * 0.5f);
     sl::Constants c{};
     for (int i = 0; i < 4; i++) c.cameraViewToClip[i] = sl::float4(0, 0, 0, 0);
-    c.cameraViewToClip[0].x = f / aspect;
-    c.cameraViewToClip[1].y = f;
-    c.cameraViewToClip[2].z = depthInverted ? nearZ / (nearZ - farZ) : farZ / (farZ - nearZ);
+    c.cameraViewToClip[0].x = fproj / aspect;
+    c.cameraViewToClip[1].y = fproj;
+    c.cameraViewToClip[2].z = f->depthInverted ? nearZ / (nearZ - farZ) : farZ / (farZ - nearZ);
     c.cameraViewToClip[2].w = 1;
-    c.cameraViewToClip[3].z = depthInverted ? -farZ * nearZ / (nearZ - farZ) : -nearZ * farZ / (farZ - nearZ);
+    c.cameraViewToClip[3].z = f->depthInverted ? -farZ * nearZ / (nearZ - farZ) : -nearZ * farZ / (farZ - nearZ);
     sl::matrixFullInvert(c.clipToCameraView, c.cameraViewToClip);
     sl::float4x4 id{};
     for (int i = 0; i < 4; i++) id[i] = sl::float4(i == 0, i == 1, i == 2, i == 3);
     c.clipToLensClip = id;
-    c.clipToPrevClip = id;   // camera motion is already in the motion vectors
+    c.clipToPrevClip = id;
     c.prevClipToClip = id;
-    c.jitterOffset = { jitterX, jitterY };
-    c.mvecScale = { mvW ? mvScaleX / mvW : 1, mvH ? mvScaleY / mvH : 1 };  // Streamline wants [-1,1]
+    c.jitterOffset = { f->jitterX, f->jitterY };
+    c.mvecScale = { f->mvW ? f->mvScaleX / (float)f->mvW : 1.0f, f->mvH ? f->mvScaleY / (float)f->mvH : 1.0f };
     c.cameraPinholeOffset = { 0, 0 };
     c.cameraPos = { 0, 0, 0 };
     c.cameraUp = { 0, 1, 0 };
@@ -199,127 +290,195 @@ extern "C" void slfg_dlss_frame(void *cmdlist, void *depth, void *mvecs, unsigne
     c.cameraFwd = { 0, 0, 1 };
     c.cameraNear = nearZ;
     c.cameraFar = farZ;
-    c.cameraFOV = fov;  // radians, per Streamline
+    c.cameraFOV = fov;
     c.cameraAspectRatio = aspect;
-    c.depthInverted = depthInverted ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+    c.depthInverted = f->depthInverted ? sl::Boolean::eTrue : sl::Boolean::eFalse;
     c.cameraMotionIncluded = sl::Boolean::eTrue;
     c.motionVectors3D = sl::Boolean::eFalse;
-    c.reset = reset || !fgOn ? sl::Boolean::eTrue : sl::Boolean::eFalse;  // fresh start after frame gen was off
-    sl::Result rc = pSetConstants(c, *token, viewport);
+    int fgNow = __atomic_load_n(&fgOn, __ATOMIC_ACQUIRE);
+    c.reset = (f->reset || flickReset || !fgNow) ? sl::Boolean::eTrue : sl::Boolean::eFalse;
 
-    // Copied by Streamline right now (eOnlyValidNow), on the game's command list.
+    sl::Result rc = pSetConstants(c, *tok, viewport);
     const uint32_t srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-    sl::Resource rd(sl::ResourceType::eTex2d, depth, srv), rm(sl::ResourceType::eTex2d, mvecs, srv);
-    sl::Extent ed{ 0, 0, depthW, depthH }, em{ 0, 0, mvW, mvH };
+    sl::Resource rd(sl::ResourceType::eTex2d, f->depth, srv);
+    sl::Resource rm(sl::ResourceType::eTex2d, f->mvecs, srv);
+    sl::Extent ed{ 0, 0, f->depthW, f->depthH }, em{ 0, 0, f->mvW, f->mvH };
     sl::ResourceTag tags[] = {
         sl::ResourceTag(&rd, sl::kBufferTypeDepth, sl::ResourceLifecycle::eOnlyValidNow, &ed),
         sl::ResourceTag(&rm, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eOnlyValidNow, &em),
     };
-    sl::Result rt = pSetTag(*token, viewport, tags, 2, (sl::CommandBuffer *)cmdlist);
+    sl::Result rt = pSetTag(*tok, viewport, tags, 2, (sl::CommandBuffer *)f->cmdlist);
+
+    PureFrameEntry entry{};
+    entry.frame_id = fid;
+    entry.token = (void *)tok;
+    entry.cmdlist = f->cmdlist;
+    entry.eval_qpc = (uint64_t)tBefore.QuadPart;
+    entry.sleep_ms = sleepMs;
+
+    AcquireSRWLockExclusive(&fifoLock);
+    PureFrameEntry ev{};
+    int evicted = pure_fifo_push(&tokenFifo, &entry, &ev);
+    ReleaseSRWLockExclusive(&fifoLock);
+    if (evicted) LOG("STREAMLINE token FIFO overflow; dropped frame %u", ev.frame_id);
+
+    hudless_eval(f->cmdlist, fid, fgNow);
+    telemetry_update_upscaler(f->is_fsr2 ? "FSR2" : "DLSS", f->depthW, f->depthH, f->outW, f->outH,
+                              evalFrameMs > 0.0 ? (float)(1000.0 / evalFrameMs) : 0.0f);
+
     static int logged;
-    if (logged++ < 3 || rc != sl::Result::eOk || rt != sl::Result::eOk)
-        if (logged < 20) LOG("STREAMLINE frame %u: constants -> %d, tags -> %d (depth %ux%u mv %ux%u out %ux%u)",
-                             frameIndex, (int)rc, (int)rt, depthW, depthH, mvW, mvH, outW, outH);
+    if (logged++ < 3 || rc != sl::Result::eOk || rt != sl::Result::eOk) {
+        if (logged < 20)
+            LOG("STREAMLINE frame %u: constants -> %d, tags -> %d (depth %ux%u mv %ux%u out %ux%u)",
+                fid, (int)rc, (int)rt, f->depthW, f->depthH, f->mvW, f->mvH, f->outW, f->outH);
+    }
 }
 
-// ---- HUD-free image ---------------------------------------------------------
-// D3DMetal builds generated frames from a HUD-free image when it gets one
-// (DLSSG.HUDLess) and lays the HUD on top unwarped. ngxlog.c copies the
-// finished picture just before RDR2 starts drawing its HUD; tag that copy.
-static ID3D12CommandQueue *gameQueue;  // the queue the game's swapchain was made with (also draws the menu)
+extern "C" void slfg_attach_hudless(uint32_t frame_id, void *hudless_tex) {
+    if (!hudless_tex) return;
+    AcquireSRWLockExclusive(&fifoLock);
+    pure_fifo_attach_hudless(&tokenFifo, frame_id, hudless_tex);
+    ReleaseSRWLockExclusive(&fifoLock);
+}
 
-static void hudless_tag(void) {
-    ID3D12Resource *t = (ID3D12Resource *)hudless_take();
-    if (!t || !token || !pSetTag) return;
+static int hudless_tag(ID3D12Resource *t, sl::FrameToken *tok) {
+    if (!t || !tok || !pSetTag) return 0;
     D3D12_RESOURCE_DESC d = t->GetDesc();
     const uint32_t srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     sl::Resource r(sl::ResourceType::eTex2d, t, srv);
     sl::Extent e{ 0, 0, (uint32_t)d.Width, d.Height };
     sl::ResourceTag tag(&r, sl::kBufferTypeHUDLessColor, sl::ResourceLifecycle::eValidUntilPresent, &e);
-    sl::Result rt = pSetTag(*token, viewport, &tag, 1, nullptr);
+    sl::Result rt = pSetTag(*tok, viewport, &tag, 1, nullptr);
     static int logged;
-    if (logged++ < 3 || rt != sl::Result::eOk) if (logged < 20) LOG("HUDLESS %llux%u tag -> %d", d.Width, d.Height, (int)rt);
+    if (logged++ < 3 || rt != sl::Result::eOk) {
+        if (logged < 20) LOG("HUDLESS %llux%u tag -> %d", (unsigned long long)d.Width, d.Height, (int)rt);
+    }
+    return rt == sl::Result::eOk;
 }
 
-// ---- Present markers + frame-gen on/off around resizes ---------------------
-// The game holds Streamline's proxy swapchain; we patch the proxy's method
-// table (in sl.interposer.dll) to add the Reflex present markers it requires.
-static void *oPresent, *oPresent1, *oResize, *oResize1, *oFullscreen;
-static void *gameSc;  // the game's proxy (other proxies share its method table)
-
-// Presents with no DLSS evaluate before them (pause menu, DLSS off) give frame
-// generation nothing new to interpolate, so it goes off until DLSS frames come
-// back. Three in a row, not one, in case evaluate and Present ever run out of order.
-static void before_present(IDXGISwapChain *sc) {
-    IDXGISwapChain3 *sc3 = nullptr;  // the backbuffer, for the HUD-free capture
+static int before_present(IDXGISwapChain *sc, PureFrameEntry *outEntry) {
+    IDXGISwapChain3 *sc3 = nullptr;
     if (SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&sc3)))) {
         ID3D12Resource *bb = nullptr;
-        sc3->GetBuffer(sc3->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&bb));
-        hudless_present(bb);
-        if (bb) bb->Release();
+        if (SUCCEEDED(sc3->GetBuffer(sc3->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&bb))) && bb) {
+            hudless_present(bb);
+            bb->Release();
+        }
         sc3->Release();
     }
-    if (InterlockedExchange(&dlssFrames, 0)) missed = 0;
+
+    AcquireSRWLockExclusive(&fifoLock);
+    int haveTok = pure_fifo_pop(&tokenFifo, outEntry);
+    ReleaseSRWLockExclusive(&fifoLock);
+
+    if (haveTok) missed = 0;
     else if (++missed >= 3 && fgOn) set_mode(0);
-    if (!token) return;
-    if (pMarker) { pMarker(sl::PCLMarker::eRenderSubmitEnd, *token); pMarker(sl::PCLMarker::ePresentStart, *token); }
-    if (wantOn && fgset.framegen && !fgOn && !missed) set_mode(1);
-    if (!fgset.framegen && fgOn) set_mode(0);
-    if (fgOn) hudless_tag();
-    menu_present(sc, gameQueue);
-}
-static void after_present(void) {
-    if (token && pMarker) pMarker(sl::PCLMarker::ePresentEnd, *token);
-    LONG n = ++presents;
-    if (pDLSSGGetState && (n == onAt + 60 || n % 3600 == 0)) {  // status=0x0: real generated frames
-        sl::DLSSGState s{};
-        if (pDLSSGGetState(viewport, s, nullptr) == sl::Result::eOk)
-            LOG("STREAMLINE status after %ld presents: status=0x%x framesPresented=%u vsyncSupport=%d minSize=%u vram=%llu MB",
-                n, (unsigned)s.status, s.numFramesActuallyPresented, (int)s.bIsVsyncSupportAvailable,
-                s.minWidthOrHeight, (unsigned long long)(s.estimatedVRAMUsageInBytes >> 20));
+
+    int mode = __atomic_load_n(&fgset.fg_mode, __ATOMIC_ACQUIRE);
+    int autoOff = (mode == FG_MODE_AUTO) && __atomic_load_n(&autoDisabled, __ATOMIC_ACQUIRE);
+    int shouldOn = wantOn && (mode != FG_MODE_OFF) && !autoOff && !missed;
+    if (shouldOn && !fgOn) set_mode(1);
+    else if (!shouldOn && fgOn) set_mode(0);
+
+    int hudTagged = 0;
+    if (haveTok && outEntry->token) {
+        sl::FrameToken *tok = (sl::FrameToken *)outEntry->token;
+        if (pMarker) {
+            pMarker(sl::PCLMarker::eRenderSubmitEnd, *tok);
+            pMarker(sl::PCLMarker::ePresentStart, *tok);
+        }
+        if (fgOn && outEntry->hudless_tex)
+            hudTagged = hudless_tag((ID3D12Resource *)outEntry->hudless_tex, tok);
     }
+
+    // Always invoke overlay even when token FIFO is empty (pause/main menu/loading).
+    SlfgOverlayFn ov = __atomic_load_n(&overlayCb, __ATOMIC_ACQUIRE);
+    if (ov) {
+        ID3D12CommandQueue *q = nullptr;
+        AcquireSRWLockShared(&queueLock);
+        if (gameQueue) { gameQueue->AddRef(); q = gameQueue; }
+        ReleaseSRWLockShared(&queueLock);
+        ov(sc, q);
+        if (q) q->Release();
+    }
+    return haveTok && hudTagged ? 2 : haveTok;
 }
+
+static void after_present(const PureFrameEntry *fe, int tokStatus) {
+    if (tokStatus && fe && fe->token && pMarker) {
+        pMarker(sl::PCLMarker::ePresentEnd, *(sl::FrameToken *)fe->token);
+    }
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    if (lastPresQpc.QuadPart) {
+        double ms = (double)(now.QuadPart - lastPresQpc.QuadPart) * 1000.0 / (double)qpf.QuadPart;
+        if (ms > 0.1 && ms < 250.0) presFrameMs = presFrameMs * 0.9 + ms * 0.1;
+    }
+    lastPresQpc = now;
+
+    LONG n = ++presents;
+    static uint32_t lastStatus;
+    static uint64_t lastVramMB;
+    if (pDLSSGGetState && (n == onAt + 60 || n % 3600 == 0 || n % 120 == 0)) {
+        sl::DLSSGState s{};
+        if (pDLSSGGetState(viewport, s, nullptr) == sl::Result::eOk) {
+            lastStatus = (uint32_t)s.status;
+            lastVramMB = (uint64_t)(s.estimatedVRAMUsageInBytes >> 20);
+            if (n == onAt + 60 || n % 3600 == 0) {
+                LOG("STREAMLINE status after %ld presents: status=0x%x framesPresented=%u vsyncSupport=%d minSize=%u vram=%llu MB",
+                    n, (unsigned)s.status, s.numFramesActuallyPresented, (int)s.bIsVsyncSupportAvailable,
+                    s.minWidthOrHeight, (unsigned long long)lastVramMB);
+            }
+        }
+    }
+    int rsn = missed >= 3 ? 1 : __atomic_load_n(&autoReason, __ATOMIC_ACQUIRE);
+    telemetry_update_present(presFrameMs > 0.0 ? (float)(1000.0 / presFrameMs) : 0.0f,
+                             fgOn, rsn, tokStatus == 2, lastStatus, lastVramMB);
+}
+
 static HRESULT STDMETHODCALLTYPE h_Present(IDXGISwapChain *sc, UINT sync, UINT flags) {
-    if ((void *)sc != gameSc || (flags & DXGI_PRESENT_TEST))  // not the game's own, or only asks "is the window visible?"
-        return ((HRESULT(STDMETHODCALLTYPE *)(IDXGISwapChain *, UINT, UINT))oPresent)(sc, sync, flags);
-    before_present(sc);
-    HRESULT hr = ((HRESULT(STDMETHODCALLTYPE *)(IDXGISwapChain *, UINT, UINT))oPresent)(sc, sync, flags);
-    after_present();
+    if ((void *)sc != gameSc || (flags & DXGI_PRESENT_TEST))
+        return ((HRESULT (STDMETHODCALLTYPE *)(IDXGISwapChain *, UINT, UINT))(uintptr_t)oPresent)(sc, sync, flags);
+    PureFrameEntry fe{};
+    int st = before_present(sc, &fe);
+    if (fgOn && __atomic_load_n(&fgset.vsync_bypass, __ATOMIC_ACQUIRE)) sync = 0;
+    HRESULT hr = ((HRESULT (STDMETHODCALLTYPE *)(IDXGISwapChain *, UINT, UINT))(uintptr_t)oPresent)(sc, sync, flags);
+    after_present(&fe, st);
     return hr;
 }
+
 static HRESULT STDMETHODCALLTYPE h_Present1(IDXGISwapChain1 *sc, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS *pp) {
     if ((void *)sc != gameSc || (flags & DXGI_PRESENT_TEST))
-        return ((HRESULT(STDMETHODCALLTYPE *)(IDXGISwapChain1 *, UINT, UINT, const DXGI_PRESENT_PARAMETERS *))oPresent1)(sc, sync, flags, pp);
-    before_present(sc);
-    HRESULT hr = ((HRESULT(STDMETHODCALLTYPE *)(IDXGISwapChain1 *, UINT, UINT, const DXGI_PRESENT_PARAMETERS *))oPresent1)(sc, sync, flags, pp);
-    after_present();
+        return ((HRESULT (STDMETHODCALLTYPE *)(IDXGISwapChain1 *, UINT, UINT, const DXGI_PRESENT_PARAMETERS *))(uintptr_t)oPresent1)(sc, sync, flags, pp);
+    PureFrameEntry fe{};
+    int st = before_present(sc, &fe);
+    if (fgOn && __atomic_load_n(&fgset.vsync_bypass, __ATOMIC_ACQUIRE)) sync = 0;
+    HRESULT hr = ((HRESULT (STDMETHODCALLTYPE *)(IDXGISwapChain1 *, UINT, UINT, const DXGI_PRESENT_PARAMETERS *))(uintptr_t)oPresent1)(sc, sync, flags, pp);
+    after_present(&fe, st);
     return hr;
 }
-// Streamline's guide: frame generation must be off while resizing/switching fullscreen.
+
 static HRESULT STDMETHODCALLTYPE h_Resize(IDXGISwapChain *sc, UINT n, UINT w, UINT h, DXGI_FORMAT fmt, UINT fl) {
     set_mode(0);
-    HRESULT hr = ((HRESULT(STDMETHODCALLTYPE *)(IDXGISwapChain *, UINT, UINT, UINT, DXGI_FORMAT, UINT))oResize)(sc, n, w, h, fmt, fl);
-    LOG("STREAMLINE ResizeBuffers %ux%u -> 0x%lx (frame gen resumes on next present)", w, h, hr);
+    drain_tokens_and_hudless();
+    HRESULT hr = ((HRESULT (STDMETHODCALLTYPE *)(IDXGISwapChain *, UINT, UINT, UINT, DXGI_FORMAT, UINT))(uintptr_t)oResize)(sc, n, w, h, fmt, fl);
+    LOG("STREAMLINE ResizeBuffers %ux%u -> 0x%lx", w, h, hr);
     return hr;
 }
+
 static HRESULT STDMETHODCALLTYPE h_Resize1(IDXGISwapChain3 *sc, UINT n, UINT w, UINT h, DXGI_FORMAT fmt, UINT fl,
                                            const UINT *mask, IUnknown *const *q) {
     set_mode(0);
-    return ((HRESULT(STDMETHODCALLTYPE *)(IDXGISwapChain3 *, UINT, UINT, UINT, DXGI_FORMAT, UINT, const UINT *, IUnknown *const *))oResize1)(sc, n, w, h, fmt, fl, mask, q);
-}
-static HRESULT STDMETHODCALLTYPE h_Fullscreen(IDXGISwapChain *sc, BOOL on, IDXGIOutput *out) {
-    set_mode(0);
-    HRESULT hr = ((HRESULT(STDMETHODCALLTYPE *)(IDXGISwapChain *, BOOL, IDXGIOutput *))oFullscreen)(sc, on, out);
-    LOG("STREAMLINE SetFullscreenState(%d) -> 0x%lx", on, hr);
-    return hr;
+    drain_tokens_and_hudless();
+    return ((HRESULT (STDMETHODCALLTYPE *)(IDXGISwapChain3 *, UINT, UINT, UINT, DXGI_FORMAT, UINT, const UINT *, IUnknown *const *))(uintptr_t)oResize1)(sc, n, w, h, fmt, fl, mask, q);
 }
 
-static void patch(void **vt, int i, void *fn, void **o) {
-    DWORD old;
-    VirtualProtect(&vt[i], sizeof(void *), PAGE_READWRITE, &old);
-    *o = vt[i];
-    vt[i] = fn;
-    VirtualProtect(&vt[i], sizeof(void *), old, &old);
+static HRESULT STDMETHODCALLTYPE h_Fullscreen(IDXGISwapChain *sc, BOOL on, IDXGIOutput *out) {
+    set_mode(0);
+    drain_tokens_and_hudless();
+    HRESULT hr = ((HRESULT (STDMETHODCALLTYPE *)(IDXGISwapChain *, BOOL, IDXGIOutput *))(uintptr_t)oFullscreen)(sc, on, out);
+    LOG("STREAMLINE SetFullscreenState(%d) -> 0x%lx", on, hr);
+    return hr;
 }
 
 static int in_sl(void *p) {
@@ -329,52 +488,61 @@ static int in_sl(void *p) {
     return owner == slMod;
 }
 
-// The swapchain the game got from Streamline's proxy factory: already a proxy.
-// Hook the proxy's methods for the markers. (Swapchains Streamline creates on
-// the native factory are its own internal ones; never wrap or patch those.)
 static void game_swapchain(IUnknown *queue, void **sc) {
     static void **vt;
     if (!sc || !*sc) return;
     void **v = *(void ***)*sc;
-    LOG("STREAMLINE game swapchain %p, methods %p %s", *sc, (void *)v, in_sl(v) ? "in sl.interposer" : "NOT Streamline's - markers not hooked");
+    LOG("STREAMLINE game swapchain %p, methods %p %s", *sc, (void *)v,
+        in_sl(v) ? "in sl.interposer" : "NOT Streamline's - markers not hooked");
     gameSc = *sc;
-    if (gameQueue) gameQueue->Release();
-    gameQueue = nullptr;
-    queue->QueryInterface(IID_PPV_ARGS(&gameQueue));  // DX12 swapchains are made with a queue, not a device
+
+    ID3D12CommandQueue *newQ = nullptr;
+    if (queue) queue->QueryInterface(IID_PPV_ARGS(&newQ));
+    AcquireSRWLockExclusive(&queueLock);
+    ID3D12CommandQueue *oldQ = gameQueue;
+    gameQueue = newQ;
+    ReleaseSRWLockExclusive(&queueLock);
+    if (oldQ) oldQ->Release();
+
+    if (newQ) {
+        ID3D12Device *qDev = nullptr;
+        if (SUCCEEDED(newQ->GetDevice(IID_PPV_ARGS(&qDev))) && qDev) {
+            slfg_set_device(qDev);
+            qDev->Release();
+        }
+    }
+
     if (!in_sl(v) || v == vt) return;
     vt = v;
-    patch(v, 8, (void *)h_Present, &oPresent);
-    patch(v, 22, (void *)h_Present1, &oPresent1);
-    patch(v, 13, (void *)h_Resize, &oResize);
-    patch(v, 39, (void *)h_Resize1, &oResize1);
-    patch(v, 10, (void *)h_Fullscreen, &oFullscreen);
+    patch_slot(v, 8, (void *)(uintptr_t)h_Present, &oPresent);
+    patch_slot(v, 22, (void *)(uintptr_t)h_Present1, &oPresent1);
+    patch_slot(v, 13, (void *)(uintptr_t)h_Resize, &oResize);
+    patch_slot(v, 39, (void *)(uintptr_t)h_Resize1, &oResize1);
+    patch_slot(v, 10, (void *)(uintptr_t)h_Fullscreen, &oFullscreen);
 }
 
 static void *oFacSC, *oFacHwnd, *oFacCore, *oFacComp;
 static HRESULT STDMETHODCALLTYPE pf_CreateSC(void *f, IUnknown *dev, void *desc, void **out) {
-    HRESULT hr = ((HRESULT(STDMETHODCALLTYPE *)(void *, IUnknown *, void *, void **))oFacSC)(f, dev, desc, out);
+    HRESULT hr = ((HRESULT (STDMETHODCALLTYPE *)(void *, IUnknown *, void *, void **))(uintptr_t)oFacSC)(f, dev, desc, out);
     if (SUCCEEDED(hr)) game_swapchain(dev, out);
     return hr;
 }
 static HRESULT STDMETHODCALLTYPE pf_CreateSCHwnd(void *f, IUnknown *dev, HWND w, void *d, void *fd, void *o, void **out) {
-    HRESULT hr = ((HRESULT(STDMETHODCALLTYPE *)(void *, IUnknown *, HWND, void *, void *, void *, void **))oFacHwnd)(f, dev, w, d, fd, o, out);
+    HRESULT hr = ((HRESULT (STDMETHODCALLTYPE *)(void *, IUnknown *, HWND, void *, void *, void *, void **))(uintptr_t)oFacHwnd)(f, dev, w, d, fd, o, out);
     if (SUCCEEDED(hr)) game_swapchain(dev, out);
     return hr;
 }
 static HRESULT STDMETHODCALLTYPE pf_CreateSCCore(void *f, IUnknown *dev, IUnknown *win, void *d, void *o, void **out) {
-    HRESULT hr = ((HRESULT(STDMETHODCALLTYPE *)(void *, IUnknown *, IUnknown *, void *, void *, void **))oFacCore)(f, dev, win, d, o, out);
+    HRESULT hr = ((HRESULT (STDMETHODCALLTYPE *)(void *, IUnknown *, IUnknown *, void *, void *, void **))(uintptr_t)oFacCore)(f, dev, win, d, o, out);
     if (SUCCEEDED(hr)) game_swapchain(dev, out);
     return hr;
 }
 static HRESULT STDMETHODCALLTYPE pf_CreateSCComp(void *f, IUnknown *dev, void *d, void *o, void **out) {
-    HRESULT hr = ((HRESULT(STDMETHODCALLTYPE *)(void *, IUnknown *, void *, void *, void **))oFacComp)(f, dev, d, o, out);
+    HRESULT hr = ((HRESULT (STDMETHODCALLTYPE *)(void *, IUnknown *, void *, void *, void **))(uintptr_t)oFacComp)(f, dev, d, o, out);
     if (SUCCEEDED(hr)) game_swapchain(dev, out);
     return hr;
 }
 
-// Returns Streamline's proxy for a freshly created DXGI factory and hooks the
-// proxy's swapchain-creation methods; the game creates its swapchain through
-// it, so Streamline owns presentation and the game holds Streamline's proxy.
 extern "C" void *slfg_wrap_factory(void *factory) {
     static void **vt;
     if (state != 1 || !factory) return factory;
@@ -383,15 +551,20 @@ extern "C" void *slfg_wrap_factory(void *factory) {
     LOG("STREAMLINE factory %p -> proxy %p (%d)", factory, p, (int)r);
     if (r != sl::Result::eOk) return factory;
     void **v = *(void ***)p;
-    if (in_sl(v) && v != vt) {  // methods 10/15/16/24: CreateSwapChain, ForHwnd, ForCoreWindow, ForComposition
+    if (in_sl(v) && v != vt) {
         vt = v;
-        patch(v, 10, (void *)pf_CreateSC, &oFacSC);
-        patch(v, 15, (void *)pf_CreateSCHwnd, &oFacHwnd);
-        patch(v, 16, (void *)pf_CreateSCCore, &oFacCore);
-        patch(v, 24, (void *)pf_CreateSCComp, &oFacComp);
+        patch_slot(v, 10, (void *)(uintptr_t)pf_CreateSC, &oFacSC);
+        patch_slot(v, 15, (void *)(uintptr_t)pf_CreateSCHwnd, &oFacHwnd);
+        patch_slot(v, 16, (void *)(uintptr_t)pf_CreateSCCore, &oFacCore);
+        patch_slot(v, 24, (void *)(uintptr_t)pf_CreateSCComp, &oFacComp);
     }
     return p;
 }
 
-// From the DLSS side when DLSS is released/restarted (pause menus etc.).
-extern "C" void slfg_dlss_paused(int paused) { wantOn = !paused && supported; if (paused) set_mode(0); }
+extern "C" void slfg_dlss_paused(int paused) {
+    wantOn = !paused && supported;
+    if (paused) {
+        set_mode(0);
+        drain_tokens_and_hudless();
+    }
+}
