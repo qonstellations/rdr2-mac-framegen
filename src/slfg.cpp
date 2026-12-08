@@ -257,7 +257,9 @@ extern "C" void slfg_on_frame(const UpscalerFrame *f) {
         if (thresh > 0 && ((double)dx * dx + (double)dy * dy) >= (double)thresh * thresh) flickReset = 1;
     }
 
-    float fovDeg = __atomic_load_n(&fgset.dlss_fov, __ATOMIC_ACQUIRE);
+    FgSettings cfgSnap{};
+    config_snapshot(&cfgSnap);
+    float fovDeg = cfgSnap.dlss_fov;
     if (!std::isfinite(fovDeg) || fovDeg < 50.0f || fovDeg > 110.0f) fovDeg = 60.0f;
     float fov = (std::isfinite(f->fov) && f->fov > 0.05f && f->fov < 3.0f)
         ? f->fov : (fovDeg * 3.14159265f / 180.0f);

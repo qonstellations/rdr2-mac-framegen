@@ -240,6 +240,17 @@ void config_save(void) {
 #endif
 }
 
+void config_snapshot(FgSettings *out) {
+    if (!out) return;
+#ifdef _WIN32
+    AcquireSRWLockShared(&cfgLock);
+    *out = fgset;
+    ReleaseSRWLockShared(&cfgLock);
+#else
+    *out = fgset;
+#endif
+}
+
 void telemetry_update_upscaler(const char *name, uint32_t rw, uint32_t rh,
                                uint32_t ow, uint32_t oh, float baseFps) {
     TEL_WRLOCK();

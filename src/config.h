@@ -51,6 +51,7 @@ void config_write_stream(FILE *f, const FgSettings *s);
 void config_init(const wchar_t *dir);
 void config_load(void);
 void config_save(void);
+void config_snapshot(FgSettings *out);
 
 void telemetry_update_upscaler(const char *name, uint32_t rw, uint32_t rh,
                                uint32_t ow, uint32_t oh, float baseFps);
