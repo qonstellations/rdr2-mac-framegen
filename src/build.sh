@@ -10,7 +10,7 @@ SL=../streamline/src/include
 CC="x86_64-w64-mingw32-gcc -O2 -std=c11 -Wall -Wextra -Werror"
 CXX="x86_64-w64-mingw32-g++ -O2 -std=c++17 -fno-threadsafe-statics -Wall -Wextra -Werror"
 
-C_SRCS="pure_ring.c pure_logcache.c pure_rtv.c pure_fifo.c config.c log.c hooks.c version_proxy.c upscaler_ngx.c upscaler_fsr2.c dxgi_hooks.c hudless.c fallback_fg.c main.c"
+C_SRCS="pure_ring.c pure_logcache.c pure_rtv.c pure_fifo.c config.c log.c hooks.c version_proxy.c input_guard.c upscaler_ngx.c upscaler_fsr2.c dxgi_hooks.c hudless.c fallback_fg.c main.c"
 OBJS=""
 
 for f in $C_SRCS; do

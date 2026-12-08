@@ -21,7 +21,10 @@ static wchar_t iniPath[1100];
 #define TEL_RDUNLOCK() ReleaseSRWLockShared(&telLock)
 #else
 #include <pthread.h>
+static pthread_mutex_t cfgLock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t telLock = PTHREAD_MUTEX_INITIALIZER;
+#define CFG_WRLOCK()   pthread_mutex_lock(&cfgLock)
+#define CFG_WRUNLOCK() pthread_mutex_unlock(&cfgLock)
 #define TEL_WRLOCK()   pthread_mutex_lock(&telLock)
 #define TEL_WRUNLOCK() pthread_mutex_unlock(&telLock)
 #define TEL_RDLOCK()   pthread_mutex_lock(&telLock)
@@ -247,8 +250,19 @@ void config_snapshot(FgSettings *out) {
     *out = fgset;
     ReleaseSRWLockShared(&cfgLock);
 #else
+    CFG_WRLOCK();
     *out = fgset;
+    CFG_WRUNLOCK();
 #endif
+}
+
+void config_apply(const FgSettings *in) {
+    if (!in) return;
+    FgSettings clamped = *in;
+    config_clamp(&clamped);
+    CFG_WRLOCK();
+    fgset = clamped;
+    CFG_WRUNLOCK();
 }
 
 void telemetry_update_upscaler(const char *name, uint32_t rw, uint32_t rh,

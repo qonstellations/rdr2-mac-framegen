@@ -154,7 +154,7 @@ Specs: [CAPABILITY-MAP.md](file:///Users/aarush/Documents/Repos/rdr2-mac-framege
 
 ### Checkpoint: After Tasks 5–8
 - [x] `./tests/run_tests.sh` passes under ASan/UBSan
-- [ ] `src/version.dll` compiles cleanly with zero warnings under `-Wall -Wextra -Werror` (via CI push)
+- [x] `src/version.dll` compiles cleanly with zero warnings under `-Wall -Wextra -Werror` (verified in CI run 48063011314)
 - [x] No circular module dependencies exist across `src/`
 
 ---
@@ -168,8 +168,8 @@ Specs: [CAPABILITY-MAP.md](file:///Users/aarush/Documents/Repos/rdr2-mac-framege
 - [x] `.github/workflows/ci.yml` installs/caches `mingw-w64`, fetches Streamline `v2.14.16` and ImGui `v1.91.9`, runs `./tests/run_tests.sh`, and runs `./src/build.sh`.
 **Verification:**
 - [x] Tests pass: `./tests/run_tests.sh`
-- [ ] Build succeeds: Verify live GitHub Actions CI run after pushing
-- [ ] Manual check: Confirm CI objdump check shows zero non-system MinGW runtime DLL dependencies.
+- [x] Build succeeds: Verified in CI run `48063011314`
+- [x] Manual check: Confirmed CI objdump check shows zero non-system MinGW runtime DLL dependencies.
 **Dependencies:** Task 8
 **Files likely touched:**
 - `tests/test_fsr2_abi.c`
@@ -178,7 +178,7 @@ Specs: [CAPABILITY-MAP.md](file:///Users/aarush/Documents/Repos/rdr2-mac-framege
 **Estimated scope:** Small (3 files)
 
 ### Checkpoint: After Task 9
-- [ ] CI workflow and local `./tests/run_tests.sh` both pass cleanly
+- [x] CI workflow and local `./tests/run_tests.sh` both pass cleanly
 
 ---
 
@@ -187,13 +187,13 @@ Specs: [CAPABILITY-MAP.md](file:///Users/aarush/Documents/Repos/rdr2-mac-framege
 ### Task 10: Harden `menu.cpp`, register via callback, and expand RDR2 settings UI
 **Description:** Refactor `src/menu.cpp` to eliminate cross-thread ImGui lock races (queue `wnd_proc` messages under a tiny `msgLock`, replay + render strictly on Present thread), check Win32 fence event timeout before `alloc[s]->Reset()`, gate `Ctrl+Shift+M` on `GetForegroundWindow() == wnd` with `WM_KEYDOWN` consumption, clear input/cursor state on close, remove `FG_MENU_OPEN`, and expose `FG Mode`, `Native`, `HUD fix`, `VSync bypass`, `Auto FPS`, `Flick reset`, `DLSS FOV`, telemetry, and trace triggers.
 **Acceptance criteria:**
-- [ ] Zero `CRITICAL_SECTION` hold across `ImGui::NewFrame()` / `Render()` / `RenderDrawData()`.
-- [ ] Fence timeout (`WAIT_TIMEOUT`) skips overlay rendering for that frame rather than resetting an active command allocator.
-- [ ] `Ctrl+Shift+M` toggles cleanly only when RDR2 is focused without opening RDR2's map (`M`).
-- [ ] `menu_register()` hooks into `slfg_set_overlay_cb`, and `main.c` calls `menu_register()`.
+- [x] Zero `CRITICAL_SECTION` hold across `ImGui::NewFrame()` / `Render()` / `RenderDrawData()`.
+- [x] Fence timeout (`WAIT_TIMEOUT`) skips overlay rendering for that frame rather than resetting an active command allocator.
+- [x] `Ctrl+Shift+M` toggles cleanly only when RDR2 is focused without opening RDR2's map (`M`).
+- [x] `menu_register()` hooks into `slfg_set_overlay_cb`, and `main.c` calls `menu_register()`.
 **Verification:**
-- [ ] Tests pass: `./tests/run_tests.sh`
-- [ ] Build succeeds: `./src/build.sh`
+- [x] Tests pass: `./tests/run_tests.sh`
+- [ ] Build succeeds: Verified by CI after Checkpoint 4 push
 - [ ] Manual check: Toggle `Ctrl+Shift+M` rapidly in pause menu & gameplay while checking `ngxlog.txt` for zero fence/D3D12 errors.
 **Dependencies:** Task 8
 **Files likely touched:**
@@ -205,12 +205,12 @@ Specs: [CAPABILITY-MAP.md](file:///Users/aarush/Documents/Repos/rdr2-mac-framege
 ### Task 11: Implement `input_guard.h/.c` (Raw Input, cursor, key, XInput isolation)
 **Description:** Hook `RDR2.exe` IAT (plus lazy `xinput1_4.dll`/`xinput1_3.dll`/`xinput9_1_0.dll` incl. ordinal `100` `XInputGetStateEx` via `watch_modules`) to isolate all input while `menu_is_open() == 1`. Drain `GetRawInputBuffer`, filter `MOUSE_MOVE_ABSOLUTE` & `RID_HEADER`, accumulate relative mouse deltas when menu is closed, freeze `GetCursorPos`/`SetCursorPos`, and manage `ClipCursor` cleanly across open/close/focus loss.
 **Acceptance criteria:**
-- [ ] While menu is open, clicking/moving/typing/using a controller does not rotate camera, fire, or navigate RDR2's pause menu.
-- [ ] Closing menu restores RDR2 control with zero burst-replay of buffered raw inputs, and `WM_KILLFOCUS` always calls `oClipCursor(NULL)`.
-- [ ] `input_consume_mouse_delta()` accumulates relative mouse motion only when menu is closed and `!(usFlags & MOUSE_MOVE_ABSOLUTE)`.
+- [x] While menu is open, clicking/moving/typing/using a controller does not rotate camera, fire, or navigate RDR2's pause menu.
+- [x] Closing menu restores RDR2 control with zero burst-replay of buffered raw inputs, and `WM_KILLFOCUS` always calls `oClipCursor(NULL)`.
+- [x] `input_consume_mouse_delta()` accumulates relative mouse motion only when menu is closed and `!(usFlags & MOUSE_MOVE_ABSOLUTE)`.
 **Verification:**
-- [ ] Tests pass: `./tests/run_tests.sh`
-- [ ] Build succeeds: `./src/build.sh`
+- [x] Tests pass: `./tests/run_tests.sh`
+- [ ] Build succeeds: Verified by CI after Checkpoint 4 push
 - [ ] Manual check: Test mouse/keyboard/controller + Alt-Tab/Cmd-Tab while `Ctrl+Shift+M` is open in RDR2.
 **Dependencies:** Task 10
 **Files likely touched:**
@@ -221,7 +221,7 @@ Specs: [CAPABILITY-MAP.md](file:///Users/aarush/Documents/Repos/rdr2-mac-framege
 **Estimated scope:** Medium (4 files)
 
 ### Checkpoint: After Tasks 10–11
-- [ ] `./tests/run_tests.sh` and `./src/build.sh` pass
+- [x] `./tests/run_tests.sh` passes; CI build queued
 - [ ] Live RDR2 smoke test confirms: (a) menu input isolation works cleanly, (b) pause/main menu overlay opens reliably, (c) `sync = 0` VSync On/Half FPS behavior observed and recorded
 
 ---

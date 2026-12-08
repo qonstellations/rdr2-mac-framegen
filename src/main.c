@@ -4,12 +4,13 @@
 #include <psapi.h>
 #include <wchar.h>
 #include "config.h"
+#include "input_guard.h"
 #include "log.h"
+#include "menu.h"
 #include "slfg.h"
 #include "upscaler.h"
 
 void version_proxy_init(void);
-void menu_register(void);
 
 static wchar_t gDir[1024];
 
@@ -32,6 +33,7 @@ static DWORD WINAPI watch_modules(void *unused) {
                 wchar_t p[MAX_PATH];
                 if (GetModuleFileNameW(mods[i], p, MAX_PATH)) {
                     dxgi_hooks_try_module(mods[i], p);
+                    input_guard_on_module(mods[i], p);
                     L("module %p %ls", (void *)mods[i], p);
                 }
             }
@@ -72,6 +74,8 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, void *res) {
     log_install_veh();
     version_proxy_init();
     dxgi_hooks_init(gDir);
+    dxgi_hooks_set_module_cb(input_guard_on_module);
+    input_guard_install();
     menu_register();
 
     HANDLE th = CreateThread(NULL, 0, watch_modules, NULL, 0, NULL);
